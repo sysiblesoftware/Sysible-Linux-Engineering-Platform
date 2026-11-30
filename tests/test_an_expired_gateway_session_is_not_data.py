@@ -88,3 +88,58 @@ def test_the_built_console_carries_the_guard():
     assert blobs, "no built JS found"
     assert any("Session expired" in b.read_text(errors="ignore") for b in blobs), \
         "rebuild the console (npm run build)"
+
+
+# --- the remedy must not be able to repeat ------------------------------------
+#
+# Everything above pins that an expired session is DETECTED. None of it pinned
+# what happens when the reload does not cure what was detected -- and that is a
+# different failure, with a far worse shape.
+#
+# Reproduced headless from the published bundle: served standalone, where no
+# gateway turns /api/* into a sign-in redirect, every API call came back HTML,
+# _isSignInPage fired, the console reloaded, and the next load did exactly the
+# same. NAV -> /slep/, NAV -> /slep/, NAV -> /slep/, twelve times and counting,
+# never mounting. The user sees a background and nothing else; there is no
+# console error to find, because nothing threw. The container log shows only the
+# same page load repeating, which reads as ordinary traffic.
+
+
+def test_the_reload_is_guarded(api_js):
+    """A reload that did not fix the condition must not be tried again."""
+    assert "_mayReloadOnce" in api_js, (
+        "window.location.reload() is reachable with no once-only guard; one bad "
+        "HTML answer on an /api/* path becomes an infinite reload")
+    body = api_js[api_js.index("function _sessionGone"):]
+    body = body[:body.index("\n}")]
+    assert "_mayReloadOnce()" in body, "the guard is defined but _sessionGone does not consult it"
+
+
+def test_the_guard_survives_the_reload_but_not_the_tab(api_js):
+    """sessionStorage is the lifetime that makes this work. A module variable is
+    wiped by the very reload it is meant to count; localStorage would outlive the
+    tab and suppress a legitimate reload tomorrow."""
+    g = api_js[api_js.index("function _mayReloadOnce"):]
+    g = g[:g.index("\n}")]
+    assert "sessionStorage" in g, "the guard does not survive the reload it guards"
+    assert "localStorage" not in g, "a localStorage guard outlives the tab"
+
+
+def test_no_storage_means_no_reload(api_js):
+    """A browser that refuses storage must get NO reload rather than an
+    unguarded one -- a visible 'sign in again' beats an invisible loop."""
+    g = api_js[api_js.index("function _mayReloadOnce"):]
+    g = g[:g.index("\n}")]
+    assert "catch { return false }" in g.replace("  ", " "), (
+        "a storage failure falls through to allowing the reload, which is the "
+        "unguarded behaviour this exists to prevent")
+
+
+def test_a_real_answer_clears_the_guard(api_js):
+    """Otherwise the single reload is spent on the first expiry and a genuine
+    one hours later gets nothing."""
+    assert "_sessionAlive" in api_js
+    for fn in ("export async function api", "export async function tail"):
+        body = api_js[api_js.index(fn):]
+        body = body[:body.index("\n}")]
+        assert "_sessionAlive()" in body, f"{fn} never marks the session live again"
