@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react'
 import { api, canWrite } from '../api.js'
-import { PipelineModal } from './Ide.jsx'
 import { JumpHostEditor, EnrollPicker, VmsModal, TestAuthModal, DiagnoseModal, PrepareJumpModal, CreateWizard } from './Infrastructure.jsx'
 
 // The infrastructure lifecycle actions (Plan/Apply/Destroy, → Inventory, Access,
@@ -13,7 +12,7 @@ import { JumpHostEditor, EnrollPicker, VmsModal, TestAuthModal, DiagnoseModal, P
 
 // Build the handler set + the [label, fn, class, title] action list for an infra
 // row `r`, wired to the given modal setters / callbacks.
-function buildActions(r, { controllers, setPipe, setVms, setEnrollFor, setJumpFor, setTestFor, setDiagFor, setPrepFor, setEditFor, onOpenRun, onOpenProject, refresh }) {
+function buildActions(r, { controllers, setVms, setEnrollFor, setJumpFor, setTestFor, setDiagFor, setPrepFor, setEditFor, onOpenRun, onOpenProject, refresh }) {
   const openProj = (extra) => onOpenProject &&
     onOpenProject({ id: r.project_id, name: r.project_name, slug: r.project_slug, ...extra })
   const run = async (target) => {
@@ -65,11 +64,18 @@ function buildActions(r, { controllers, setPipe, setVms, setEnrollFor, setJumpFo
   // from their own places — the Inventories page, the Jump Hosts card, the run views.
   // Cadence was dropped too: the IDE's "Pipeline" button already runs a multi-step
   // build→configure→maintain flow, so a second one-click preset here was redundant.
+  // A bare "Edit" sitting between Destroy and Enroll reads as "rename this row" --
+  // it was reported as "there is an edit button for build infra but it's not very
+  // intuitive, I didn't know what it did". It opens the Build-infrastructure wizard
+  // on this project's spec, so it says so, and it comes FIRST: you define the VMs,
+  // then plan/apply/destroy them. Plan, Apply and Destroy all act on what Edit VMs
+  // defines, so having it in the middle of them put the one verb that changes the
+  // definition inside the group that acts on it.
   return [
+    ['Edit VMs', () => setEditFor && setEditFor(r), 'ghost', 'Change this project\u2019s VM types, counts, images and sizes, then regenerate its Terraform. Destroy the VMs first \u2014 this rewrites the .tf.'],
     ['Plan', () => run('plan'), 'ghost', 'Terraform/OpenTofu plan'],
     ['Apply', () => run('apply'), 'primary', 'Terraform/OpenTofu apply — create the VMs'],
     ['Destroy', () => run('destroy'), 'danger ghost', 'Terraform/OpenTofu destroy', true],
-    ['Edit', () => setEditFor && setEditFor(r), 'ghost', 'Edit this infrastructure and regenerate its Terraform (after a destroy — e.g. add a VM type)'],
     ['Enroll', () => enroll(), 'primary', 'Register the applied VMs into a Controller'],
   ].map(([label, fn, cls, title, danger]) => ({ label, fn, cls, title, danger, enroll }))
 }
@@ -77,7 +83,6 @@ function buildActions(r, { controllers, setPipe, setVms, setEnrollFor, setJumpFo
 // Shared modal state + the modals JSX. `refresh` is called after enroll/access save.
 function useInfraModals({ onOpenRun, refresh }) {
   const [controllers, setControllers] = useState([])
-  const [pipe, setPipe] = useState(null)
   const [vms, setVms] = useState(null)
   const [enrollFor, setEnrollFor] = useState(null)
   const [jumpFor, setJumpFor] = useState(null)
@@ -86,11 +91,9 @@ function useInfraModals({ onOpenRun, refresh }) {
   const [prepFor, setPrepFor] = useState(null)
   const [editFor, setEditFor] = useState(null)
   useEffect(() => { api('controllers').then((d) => setControllers(d.controllers || [])).catch(() => {}) }, [])
-  const enrollPick = enrollFor && buildActions(enrollFor, { controllers, setPipe, setVms, setEnrollFor, setJumpFor, setTestFor, setDiagFor, setPrepFor, setEditFor, onOpenRun, refresh })[0].enroll
+  const enrollPick = enrollFor && buildActions(enrollFor, { controllers, setVms, setEnrollFor, setJumpFor, setTestFor, setDiagFor, setPrepFor, setEditFor, onOpenRun, refresh })[0].enroll
   const modals = (
     <>
-      {pipe && <PipelineModal project={pipe.project} initialSteps={pipe.steps}
-        onClose={() => setPipe(null)} onLaunched={(id) => { setPipe(null); onOpenRun && onOpenRun(id) }} />}
       {vms && <VmsModal data={vms} onClose={() => setVms(null)} />}
       {enrollFor && <EnrollPicker r={enrollFor} controllers={controllers}
         onClose={() => setEnrollFor(null)} onPick={(cid, env) => enrollPick(cid, env)} />}
@@ -105,7 +108,7 @@ function useInfraModals({ onOpenRun, refresh }) {
         onDone={() => { setEditFor(null); refresh && refresh() }} />}
     </>
   )
-  return { controllers, setPipe, setVms, setEnrollFor, setJumpFor, setTestFor, setDiagFor, setPrepFor, setEditFor, modals }
+  return { controllers, setVms, setEnrollFor, setJumpFor, setTestFor, setDiagFor, setPrepFor, setEditFor, modals }
 }
 
 // Bar on top of the IDE. Fetches this project's infra row; renders nothing for a

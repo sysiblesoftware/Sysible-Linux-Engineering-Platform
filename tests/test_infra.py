@@ -1197,6 +1197,56 @@ def test_libvirt_uri_allowlist():
             assert e.status_code == 400
 
 
+def test_a_base_image_url_cannot_be_smuggled_past_in_another_notation():
+    """The base_image guard resolves the host and refuses loopback/link-local, and
+    the existing tests cover the plain forms (file://, an internal host). These are
+    the notations that make an address NOT LOOK like the address it is — each one a
+    real-world SSRF filter bypass:
+
+      http://2130706433/        127.0.0.1 as a 32-bit integer
+      http://0177.0.0.1/        octal first octet
+      http://0/                 shorthand for 0.0.0.0
+      http://[::ffff:127.0.0.1] IPv4 mapped into IPv6
+      http://ok.example@IP/     the real host hidden after userinfo
+      FILE://...                scheme in a different case
+
+    All six are already refused, because the guard resolves through getaddrinfo
+    and reads the hostname through urlparse rather than pattern-matching the
+    string — which is the right design and the reason these work. The point of
+    the test is that a future "simplification" to a regex would pass the plain
+    cases and quietly open every one of these.
+
+    Verified against the real resolver, not a stub: that is what makes the
+    decimal and octal cases meaningful.
+    """
+    import backend.app as appmod
+    import fastapi
+    for bad in ("http://2130706433/x.img",
+                "http://0177.0.0.1/x.img",
+                "http://0/x.img",
+                "http://[::ffff:127.0.0.1]/x.img",
+                "http://good.example.com@169.254.169.254/latest/meta-data/",
+                "FILE:///data/vault.key",
+                "http://127.0.0.1:9100/x.img",      # SLEP's own backend port
+                "http://localhost/x.img"):
+        try:
+            appmod._validate_base_image_url(bad)
+            assert False, f"should have refused {bad}"
+        except fastapi.HTTPException as e:
+            assert e.status_code == 400
+
+    # The counterweight: an ordinary image URL and a bare pool name still pass, or
+    # the guard above is just "refuse everything" and the wizard is broken.
+    appmod._validate_base_image_url(
+        "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img")
+    appmod._validate_base_image_url("jammy.qcow2")
+    # A private LAN mirror is ALLOWED on purpose — an internal image mirror is the
+    # normal case for an air-gapped or enterprise install, and blocking RFC1918
+    # would break it. Asserted so the choice stays deliberate rather than looking
+    # like an oversight next to the loopback/link-local refusals above.
+    appmod._validate_base_image_url("http://10.0.0.5/mirror/x.img")
+
+
 def test_run_extra_vars_masked_for_viewers():
     """Security: a run row's extra_vars values are masked for viewers (may hold a
     secret typed into the Variables box); operator+ see them in full."""

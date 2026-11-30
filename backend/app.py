@@ -29,7 +29,7 @@ from contextlib import asynccontextmanager
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
-from . import (controller_import, db, engines, galaxy, gitops, infra, keydist,
+from . import (build_info, controller_import, db, engines, galaxy, gitops, hypervisor, infra, keydist,
                notifications, policy, projcfg, surveys, vault)
 from .runners import ansible_runner, molecule_runner, terraform_runner
 
@@ -580,6 +580,26 @@ async def security_headers(request: Request, call_next):
 
 
 # ------------------------------------------------------------------ health/setup
+@app.get("/version")
+def version_route(user: str = Depends(current_user)):
+    """Which SLEP this is, and what it is running.
+
+    Two questions, both unanswerable from SLEP's screens before this, and both of
+    which cost an evening: "I updated and my fix isn't here" (it had shipped four
+    days earlier; nothing could tell a stale image from a current one), and "where
+    is my project's main.tf" (a Terraform apply was quoting real line numbers while
+    the container being inspected had an empty /data/projects -- two SLEPs, and no
+    screen on either said so).
+
+    So this reports the INSTANCE as well as the build: the data directory actually
+    in use and how many projects are in it. Any signed-in user may read it: it is
+    the answer to "am I looking at the right console", which is not a privileged
+    question, and it discloses no secret. The Controller's equivalent is superuser
+    -only because it returns an absolute install path on a fleet manager; SLEP's
+    data_dir is the path an operator is already typing into docker exec."""
+    return build_info.info()
+
+
 @app.get("/healthz")
 def healthz():
     # `sso` is what the console reads before rendering anything. Without it, a
@@ -1036,6 +1056,97 @@ def list_files(pid: int, request: Request, user: str = Depends(current_user)):
     return {"files": _tree(db.project_dir(pid).resolve())}
 
 
+# Directories whose contents are never the operator's own work: version-control
+# internals, provider plugins (.terraform alone can be hundreds of megabytes of
+# vendored Go binaries), caches and dependency trees. Searching them buries the
+# three real hits in ten thousand.
+_SEARCH_SKIP_DIRS = {".git", ".terraform", "__pycache__", "node_modules",
+                     ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache",
+                     ".ruff_cache", "dist", "build", ".idea", ".vscode"}
+# A file this big is generated, vendored or a blob, not something anyone wants to
+# read a matching line out of.
+_SEARCH_MAX_BYTES = 2 * 1024 * 1024
+_SEARCH_MAX_MATCHES = 500
+_SEARCH_MAX_LINE = 400          # a minified bundle is one 2MB "line"
+
+
+@app.get("/projects/{pid}/search")
+def search_project(pid: int, request: Request, q: str = Query(...),
+                   regex: bool = Query(False), case: bool = Query(False),
+                   user: str = Depends(current_user)):
+    """Find a string in every file of a project — the IDE's Ctrl-F across the tree.
+
+    Until now the only way to find where a variable was set was to open each file
+    and look. The file tree told you what existed; nothing told you what was in it.
+
+    Plain substring by default. `regex` is opt-in because an operator typing a bare
+    `.` or `*` into a search box means the character, not the metacharacter, and
+    getting every line of every file back is not a search result.
+
+    Binary files, .git, .terraform, node_modules and the other vendored trees are
+    skipped: searching them buries three real hits in ten thousand. Results are
+    capped and say so, so a one-letter query returns a usable page instead of
+    streaming the whole project back."""
+    _guard_project(request, pid, "viewer")
+    # Strip newlines only: leading and trailing SPACES can be the point of a search
+    # (indentation, trailing whitespace). A query that is nothing but whitespace is
+    # an empty box, though, and returning every indented line is not a result --
+    # regex mode covers a deliberate `\s{3}`.
+    q = (q or "").strip("\n")
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="Nothing to search for.")
+    if len(q) > 500:
+        raise HTTPException(status_code=400, detail="That search is too long.")
+    if regex:
+        try:
+            pat = re.compile(q, 0 if case else re.IGNORECASE)
+        except re.error as e:
+            raise HTTPException(status_code=400, detail=f"That regular expression isn't valid: {e}")
+    else:
+        pat = re.compile(re.escape(q), 0 if case else re.IGNORECASE)
+
+    root = db.project_dir(pid).resolve()
+    matches, scanned, skipped = [], 0, 0
+    truncated = False
+    for p in sorted(root.rglob("*")):
+        if truncated:
+            break
+        if not p.is_file() or p.is_symlink():
+            continue
+        if any(part in _SEARCH_SKIP_DIRS for part in p.relative_to(root).parts):
+            continue
+        try:
+            if p.stat().st_size > _SEARCH_MAX_BYTES:
+                skipped += 1
+                continue
+            text = p.read_text()
+        except (OSError, UnicodeDecodeError):
+            skipped += 1          # binary, unreadable, or vanished mid-walk
+            continue
+        scanned += 1
+        rel = str(p.relative_to(root))
+        for n, line in enumerate(text.splitlines(), 1):
+            m = pat.search(line)
+            if not m:
+                continue
+            if len(matches) >= _SEARCH_MAX_MATCHES:
+                truncated = True
+                break
+            # Keep the line short enough to render, but keep the MATCH in view: a
+            # hit at column 900 of a long line must not be cut off the right edge.
+            start = 0
+            if len(line) > _SEARCH_MAX_LINE and m.start() > _SEARCH_MAX_LINE // 2:
+                start = m.start() - _SEARCH_MAX_LINE // 2
+            matches.append({"path": rel, "line": n,
+                            "text": line[start:start + _SEARCH_MAX_LINE],
+                            "col": m.start() - start, "len": max(1, m.end() - m.start()),
+                            "clipped": start > 0})
+    return {"query": q, "regex": bool(regex), "case": bool(case),
+            "matches": matches, "files_searched": scanned, "files_skipped": skipped,
+            "truncated": truncated,
+            "files_with_matches": len({m["path"] for m in matches})}
+
+
 @app.get("/projects/{pid}/file")
 def read_file(pid: int, request: Request, path: str = Query(...), user: str = Depends(current_user)):
     _guard_project(request, pid, "viewer")
@@ -1372,6 +1483,118 @@ def jump_hosts_prepare(jid: int, request: Request, body: dict = Body(default={})
     if isinstance(result, dict) and result.get("ok"):
         db.set_jump_host_prepared(jid)
     return result
+
+
+# ------------------------------------------------------------------ hypervisors
+# A hypervisor is a HOST. It was only ever configurable from inside the
+# Build-infrastructure wizard -- pick the libvirt provider, then pick "Remote KVM
+# host over SSH", and only then did the buttons that install libvirt, fix the
+# storage permissions and explain a failed boot appear. Nothing in the rail said
+# hypervisors existed, so "I don't see a hypervisor option" is what an operator
+# with four KVM hosts actually reports, and every project re-typed the same host,
+# user and URI by hand.
+def _hv_or_404(request: Request, hid: int, level: str = "operator"):
+    hv = db.get_hypervisor(hid)
+    if not hv:
+        raise HTTPException(status_code=404, detail="Hypervisor not found.")
+    _guard_object_org(request, hv.get("org_id"), level)
+    return hv
+
+
+@app.get("/hypervisors")
+def hypervisors_list(request: Request, user: str = Depends(current_user)):
+    """The KVM hosts this platform knows, scoped to the caller's organizations."""
+    return {"hypervisors": db.list_hypervisors(_visible_org_ids(request))}
+
+
+@app.post("/hypervisors")
+def hypervisors_create(request: Request, body: dict = Body(...),
+                       user: str = Depends(require_operator)):
+    """Save a hypervisor. The URI is validated by the same allow-list that guards
+    every `virsh -c` call, because this one is stored and handed to virsh later --
+    by which time nobody is looking at the form it came from."""
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="A name is required.")
+    uri = _validate_libvirt_uri(body.get("uri"))
+    host = str(body.get("host") or "").strip()
+    ssh_user = str(body.get("username") or "root").strip() or "root"
+    port = body.get("port") or 22
+    # host is optional: qemu:///system is the SLEP host itself and has no SSH target.
+    if host and not _valid_host(host):
+        raise HTTPException(status_code=400,
+                            detail="Invalid host — a hostname, IPv4, or [IPv6], no spaces.")
+    if not _valid_user(ssh_user):
+        raise HTTPException(status_code=400,
+                            detail="Invalid username — letters, digits, . _ - (no leading '-').")
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Port must be a number.")
+    if not (0 < port <= 65535):
+        raise HTTPException(status_code=400, detail="Port must be 1–65535.")
+    org_id = _coerce_org_id(body.get("org_id"))
+    _require_org(request, org_id, "operator")
+    hid = db.create_hypervisor(
+        name, uri, host=host, username=ssh_user, port=port,
+        network=infra._one_line(str(body.get("network") or "default")).strip() or "default",
+        pool=infra._one_line(str(body.get("pool") or "default")).strip() or "default",
+        org_id=org_id)
+    db.log_audit("hypervisor_created", user, f"#{hid} {name} {uri}")
+    return db.get_hypervisor(hid)
+
+
+@app.patch("/hypervisors/{hid}")
+def hypervisors_update(hid: int, request: Request, body: dict = Body(...),
+                       user: str = Depends(require_operator)):
+    _hv_or_404(request, hid)
+    fields = {}
+    if "name" in body:
+        name = str(body.get("name") or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="A name is required.")
+        fields["name"] = name
+    if "uri" in body:
+        fields["uri"] = _validate_libvirt_uri(body.get("uri"))
+    if "host" in body:
+        host = str(body.get("host") or "").strip()
+        if host and not _valid_host(host):
+            raise HTTPException(status_code=400, detail="Invalid host.")
+        fields["host"] = host
+    if "username" in body:
+        ssh_user = str(body.get("username") or "root").strip() or "root"
+        if not _valid_user(ssh_user):
+            raise HTTPException(status_code=400, detail="Invalid username.")
+        fields["username"] = ssh_user
+    if "port" in body:
+        try:
+            port = int(body.get("port") or 22)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Port must be a number.")
+        if not (0 < port <= 65535):
+            raise HTTPException(status_code=400, detail="Port must be 1–65535.")
+        fields["port"] = port
+    for key in ("network", "pool"):
+        if key in body:
+            fields[key] = infra._one_line(str(body.get(key) or "default")).strip() or "default"
+    if "org_id" in body:
+        org_id = _coerce_org_id(body.get("org_id"))
+        _require_org(request, org_id, "operator")
+        fields["org_id"] = org_id
+    db.update_hypervisor(hid, **fields)
+    db.log_audit("hypervisor_updated", user, f"#{hid} {','.join(sorted(fields))}")
+    return db.get_hypervisor(hid)
+
+
+@app.delete("/hypervisors/{hid}")
+def hypervisors_delete(hid: int, request: Request, user: str = Depends(require_operator)):
+    """Forget a hypervisor. Nothing on the host is touched and no project changes:
+    a project's URI is baked into its own variables.tf, so an apply keeps working
+    against a host that is no longer listed here."""
+    hv = _hv_or_404(request, hid)
+    db.delete_hypervisor(hid)
+    db.log_audit("hypervisor_deleted", user, f"#{hid} {hv.get('name')}")
+    return {"status": "deleted"}
 
 
 # ------------------------------------------------------------------ users (RBAC admin)
@@ -3618,6 +3841,61 @@ def _refresh_infra_cloudinit(project_id: int, emit=None, password=None) -> bool:
     return True
 
 
+def _libvirt_connect_hint(uri: str, err: str) -> str:
+    """Translate a libvirt connection failure into the thing to actually do.
+
+    This matters most against our OWN Server image. Sysible Server installs
+    libvirt-daemon-system and qemu-system and enables libvirtd -- so every package
+    is already there -- but the default `sysible` account is deliberately NOT in
+    the `libvirt` group, because membership is root-equivalent and no shipped
+    image should hand that out by default. The result is that pointing SLEP at a
+    stock Sysible Server fails on
+
+        error: Failed to connect socket to '/var/run/libvirt/libvirt-sock':
+        Permission denied
+
+    which reads as a file-permission problem and is not one. That exact wording
+    already cost an evening on the VM disks, so name the cause here rather than
+    passing the stderr through and letting it be guessed at a second time.
+
+    Returns a sentence to append, or '' when the error is not one we recognise --
+    an unrecognised failure must keep showing its own text, not a wrong guess."""
+    import re as _re
+    low = (err or "").lower()
+    m = _re.match(r"qemu\+ssh://([^@/]+)@", uri or "")
+    acct = m.group(1) if m else "the SSH account"
+    sock = "libvirt-sock" in low or "libvirt/libvirt" in low
+
+    if sock and "permission denied" in low:
+        return (f"\n\nWhat this means: libvirt IS running, but '{acct}' may not talk to it. "
+                f"This is not a file-permission problem. The account is not in the `libvirt` "
+                f"group — and on Sysible Server that is deliberate: the default account is left "
+                f"out because the group is root-equivalent. Fix it with “\U0001F6E0 Make this a "
+                f"hypervisor” below, which adds it, or by hand on the host:\n"
+                f"    sudo usermod -aG libvirt {acct}\n"
+                f"The next SSH session picks up the new group; an open one does not.")
+    if sock and ("no such file" in low or "connection refused" in low):
+        return ("\n\nWhat this means: nothing is listening on the libvirt socket, so libvirtd is "
+                "not installed or not started. “\U0001F6E0 Make this a hypervisor” below installs "
+                "it for this host's distribution and starts it.")
+    if "polkit" in low:
+        return (f"\n\nWhat this means: libvirt wants to authorise '{acct}' interactively, and an "
+                f"SSH connection has no desktop to ask. Putting the account in the `libvirt` group "
+                f"removes the question:\n    sudo usermod -aG libvirt {acct}")
+    if "permission denied (publickey" in low or "permission denied (publickey,password" in low:
+        return ("\n\nWhat this means: the host refused SLEP's key, so this never reached libvirt. "
+                "Use “\U0001F510 Install key with password” above once, and the URI will carry the "
+                "key SLEP installed.")
+    if "host key verification failed" in low or "remote host identification has changed" in low:
+        return ("\n\nWhat this means: the SLEP host does not trust this host's SSH key (or it "
+                "changed). A new key cannot be accepted from here — run `ssh-keyscan -H <host> >> "
+                "~/.ssh/known_hosts` as the SLEP service account, or clear the stale entry.")
+    if "could not resolve hostname" in low or "name or service not known" in low:
+        return ("\n\nWhat this means: the name in the URI does not resolve from the SLEP host. "
+                "Use an IP address, or add the host to DNS / /etc/hosts.")
+    return ""
+
+
 @app.post("/infra/test-hypervisor")
 def infra_test_hypervisor(body: dict = Body(...), user: str = Depends(current_user)):
     """Probe a libvirt (KVM/QEMU) hypervisor connection before applying — runs a
@@ -3647,7 +3925,8 @@ def infra_test_hypervisor(body: dict = Body(...), user: str = Depends(current_us
         ok = p.returncode == 0
         out = (p.stdout + p.stderr).strip()
         if not ok:
-            return {"ok": False, "output": out or "connection failed"}
+            return {"ok": False,
+                    "output": (out or "connection failed") + _libvirt_connect_hint(uri, out)}
         out = out or "connected."
         # Say which machine this hypervisor is, because it decides which cloud
         # images can boot on it and the operator otherwise has no way to see it.
@@ -3690,6 +3969,23 @@ def infra_test_hypervisor(body: dict = Body(...), user: str = Depends(current_us
                 ok = False
             else:
                 out += f"\n• {label} '{name}': ✓"
+        # Hardware virtualisation. The connection, the network and the pool can all
+        # be perfect on a host that will only ever run VMs under software emulation
+        # -- which looks like a working hypervisor right up to the point the VMs are
+        # unusably slow. Say it HERE, when it is cheap to fix, rather than letting
+        # the first apply be where it is discovered.
+        from .runners.terraform_runner import libvirt_acceleration
+        accel, why = libvirt_acceleration(uri)
+        if accel == "kvm":
+            out += "\n• Hardware virtualisation: ✓ KVM"
+        elif accel == "tcg":
+            out += ("\n• Hardware virtualisation: ✗ NONE — " + why + ". VMs would run about ten "
+                    "times slower, so a build will be refused. If the hypervisor is itself a VM, "
+                    "enable nested virtualisation on its host; on bare metal, enable VT-x/AMD-V "
+                    "in the firmware.")
+            ok = False
+        else:
+            out += "\n• Hardware virtualisation: could not be checked (" + why + ")"
         return {"ok": ok, "output": out}
     except subprocess.TimeoutExpired:
         return {"ok": False, "output":
@@ -3776,29 +4072,56 @@ def infra_hypervisor_networks(body: dict = Body(...), user: str = Depends(curren
             "output": f"{len(nets or [])} network(s), {len(pools or [])} pool(s)."}
 
 
+def _virsh_activate(uri: str, kind: str, name: str):
+    """Start a defined-but-inactive pool or network, and make it survive a reboot.
+
+    One helper for both because they are the same operation on two object types
+    (`virsh pool-start` / `virsh net-start`, then the matching `-autostart`), and
+    the pool half shipped alone: a network defined but INACTIVE fails an apply
+    exactly as a pool does, and the operator was told nothing and offered nothing.
+    `kind` is 'pool' or 'net'; it is never taken from the request."""
+    import shutil
+    assert kind in ("pool", "net"), kind
+    noun = "pool" if kind == "pool" else "network"
+    if not name:
+        raise HTTPException(status_code=400, detail=f"A {noun} name is required.")
+    if not shutil.which("virsh"):
+        return {"ok": False, "output": f"`virsh` isn't installed on the SLEP host — run "
+                                       f"`virsh {kind}-start {name}` on the hypervisor."}
+    try:
+        p = subprocess.run(["virsh", "-c", uri, f"{kind}-start", name],
+                           capture_output=True, text=True, timeout=25, env=dict(os.environ))
+        subprocess.run(["virsh", "-c", uri, f"{kind}-autostart", name],
+                       capture_output=True, text=True, timeout=15, env=dict(os.environ))
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "output": str(e)}
+    ok = p.returncode == 0 or "already active" in (p.stderr or "").lower()
+    return {"ok": ok, "output": (f"\u2713 {noun} '{name}' is active, and set to start on boot."
+                                 if ok else
+                                 (p.stderr or p.stdout or f"{kind}-start failed").strip()[:200])}
+
+
 @app.post("/infra/hypervisor-pool-start")
 def infra_hypervisor_pool_start(body: dict = Body(...), user: str = Depends(require_operator)):
     """Start (activate) a defined-but-inactive storage pool on the hypervisor —
     `virsh pool-start <pool>` — the one-click fix for the 'pool defined but INACTIVE'
     preflight failure, so the operator doesn't have to SSH to the host to run it.
     Also flips autostart on so it survives a hypervisor reboot."""
-    import shutil
-    uri = _validate_libvirt_uri(body.get("uri"))
-    pool = infra._one_line(str(body.get("pool") or "")).strip()
-    if not pool:
-        raise HTTPException(status_code=400, detail="A pool name is required.")
-    if not shutil.which("virsh"):
-        return {"ok": False, "output": "`virsh` isn't installed on the SLEP host — run `virsh pool-start " + pool + "` on the hypervisor."}
-    try:
-        p = subprocess.run(["virsh", "-c", uri, "pool-start", pool],
-                           capture_output=True, text=True, timeout=25, env=dict(os.environ))
-        subprocess.run(["virsh", "-c", uri, "pool-autostart", pool],
-                       capture_output=True, text=True, timeout=15, env=dict(os.environ))
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "output": str(e)}
-    ok = p.returncode == 0 or "already active" in (p.stderr or "").lower()
-    return {"ok": ok, "output": (f"✓ pool '{pool}' is active." if ok
-                                 else (p.stderr or p.stdout or "pool-start failed").strip()[:200])}
+    return _virsh_activate(_validate_libvirt_uri(body.get("uri")), "pool",
+                           infra._one_line(str(body.get("pool") or "")).strip())
+
+
+@app.post("/infra/hypervisor-net-start")
+def infra_hypervisor_net_start(body: dict = Body(...), user: str = Depends(require_operator)):
+    """Start (activate) a defined-but-inactive virtual network — the twin of the
+    pool fix above, which shipped without it.
+
+    libvirt will not attach an interface to an inactive network, so the apply dies
+    on the first domain; and because the wizard's dropdown only appended
+    '— inactive' to the option text, an operator who picked the host's real network
+    saw nothing wrong and got no button. Same one click, same autostart."""
+    return _virsh_activate(_validate_libvirt_uri(body.get("uri")), "net",
+                           infra._one_line(str(body.get("network") or "")).strip())
 
 
 def _virsh_list_domains(uri: str):
@@ -3959,36 +4282,12 @@ def infra_install_hypervisor_key(request: Request, body: dict = Body(...), user:
     `password` may be a literal or a Vault variable (`vault.NAME`), so the secret
     doesn't ride in the clear. Requires `sshpass` on the SLEP host; without it we
     return the manual copy command instead of failing silently."""
-    import re
     import shutil
-    host = infra._one_line(str(body.get("host") or "")).strip()
-    if host and not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]+", host):
-        raise HTTPException(status_code=400, detail="That host name/IP looks invalid.")
-    ssh_user = infra._one_line(str(body.get("user") or "root")).strip() or "root"
-    if not re.fullmatch(r"[A-Za-z0-9._\-]+", ssh_user):
-        raise HTTPException(status_code=400, detail="That SSH user looks invalid.")
-    port = str(body.get("port") or "22").strip() or "22"
-    if not host:
-        raise HTTPException(status_code=400, detail="A host is required.")
-    if not port.isdigit():
-        raise HTTPException(status_code=400, detail="Port must be a number.")
-    raw = str(body.get("password") or "").strip()
-    # Defense in depth: a Vault plaintext resolved here is offered as the SSH password
-    # to an operator-CHOSEN external host — a cross-org decryption oracle in the wrong
-    # hands. Restrict Vault refs to a system admin and audit-log the secret name; a
-    # literal password is unchanged (any operator). Resolution is org-scoped besides.
-    ref_name = _secret_ref_name(raw)
-    if ref_name:
-        if not _is_system_admin(_session_or_401(request)["role"]):
-            raise HTTPException(status_code=403,
-                                detail="Only a system administrator may use a Vault variable as the install "
-                                       "password here — enter the host password directly instead.")
-        db.log_audit("hypervisor_key_vault_pw", user, f"{ref_name} → {ssh_user}@{host}:{port}")
-    pw = _resolve_secret_ref(raw, org_ids=_visible_org_ids(request)) if raw else ""
-    if raw and not pw:
-        raise HTTPException(status_code=400,
-                            detail=f"Vault variable '{raw}' not found — add it under Secrets first, "
-                                   f"or enter the host password directly.")
+    # Same validation as every other hypervisor-over-SSH action, including the guard
+    # that stops a Vault reference being used as a decryption oracle against an
+    # operator-chosen host. One copy, so it cannot be enforced in three places
+    # out of four.
+    host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_key_vault_pw")
     if not pw:
         raise HTTPException(status_code=400, detail="A password is required to install the key.")
     # ONE key for everything: SLEP's managed key (also baked into VMs + used for the
@@ -4049,6 +4348,282 @@ def infra_install_hypervisor_key(request: Request, body: dict = Body(...), user:
     return {"ok": False, "output": err[:400] or "Password install failed (check the user/password)."}
 
 
+# ---------------------------------------------------------------- hypervisors
+#
+# Making a plain Linux host into a hypervisor, and keeping its storage usable.
+# SLEP drives hypervisors it does not own, and until now it could only *test* a
+# connection, *list* what was already there and *start* a pool somebody else had
+# defined. A freshly installed host had no pool, no network and usually no libvirt
+# at all, and the first sign of it was a Terraform apply dying halfway through.
+#
+# Nothing here is Debian-specific: hypervisor.py resolves the package family off
+# /etc/os-release's ID/ID_LIKE chain, so Linux Mint and Sysible Server reach the
+# same package set without being named, and RHEL/SUSE/Arch/Alpine have their own.
+
+def _hypervisor_ssh_target(request: Request, body: dict, user: str, audit_tag: str):
+    """Validate the {host,user,port,password} every hypervisor-over-SSH action takes.
+
+    Factored out of infra_install_hypervisor_key: four endpoints need exactly this
+    and a copy each is how the Vault-reference guard below ends up enforced in
+    three places out of four."""
+    import re
+    # A SAVED hypervisor may stand in for the four fields. Resolved here, in the
+    # one validator all five action endpoints already go through, so picking a
+    # host from the new Hypervisors page reaches exactly the same checks as typing
+    # it -- including the org guard, which is why it is resolved rather than
+    # trusted: an id from one organization must not act on another's host.
+    hid = body.get("hypervisor_id")
+    if hid not in (None, "", 0, "0"):
+        try:
+            hv = db.get_hypervisor(int(hid))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="That hypervisor id looks invalid.")
+        if not hv:
+            raise HTTPException(status_code=404, detail="Hypervisor not found.")
+        _guard_object_org(request, hv.get("org_id"), "operator")
+        body = dict(body)
+        body.setdefault("host", hv.get("host") or "")
+        body.setdefault("user", hv.get("username") or "root")
+        body.setdefault("port", str(hv.get("port") or 22))
+    host = infra._one_line(str(body.get("host") or "")).strip()
+    if host and not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]+", host):
+        raise HTTPException(status_code=400, detail="That host name/IP looks invalid.")
+    ssh_user = infra._one_line(str(body.get("user") or "root")).strip() or "root"
+    if not re.fullmatch(r"[A-Za-z0-9._\-]+", ssh_user):
+        raise HTTPException(status_code=400, detail="That SSH user looks invalid.")
+    port = str(body.get("port") or "22").strip() or "22"
+    if not host:
+        raise HTTPException(status_code=400, detail="A host is required.")
+    if not port.isdigit():
+        raise HTTPException(status_code=400, detail="Port must be a number.")
+    raw = str(body.get("password") or "").strip()
+    # Defense in depth: a Vault plaintext resolved here is offered as the SSH password
+    # to an operator-CHOSEN external host — a cross-org decryption oracle in the wrong
+    # hands. Restrict Vault refs to a system admin and audit-log the secret name; a
+    # literal password is unchanged (any operator). Resolution is org-scoped besides.
+    ref_name = _secret_ref_name(raw)
+    if ref_name:
+        if not _is_system_admin(_session_or_401(request)["role"]):
+            raise HTTPException(status_code=403,
+                                detail="Only a system administrator may use a Vault variable as the "
+                                       "password here — enter the host password directly instead.")
+        db.log_audit(audit_tag, user, f"{ref_name} → {ssh_user}@{host}:{port}")
+    pw = _resolve_secret_ref(raw, org_ids=_visible_org_ids(request)) if raw else ""
+    if raw and not pw:
+        raise HTTPException(status_code=400,
+                            detail=f"Vault variable '{raw}' not found — add it under Secrets first, "
+                                   f"or enter the host password directly.")
+    return host, ssh_user, port, pw
+
+
+def _run_on_hypervisor(host: str, ssh_user: str, port: str, pw: str, script: str,
+                       env_prefix: str = "", timeout: int = 600):
+    """Run a POSIX sh script on a hypervisor over SSH. Returns (ok, stdout, error).
+
+    The password rides on stdin, which the script reads as its first line for sudo —
+    never in argv, so it is not in `ps` on the host. Script PARAMETERS come in as
+    shell assignments prepended to the script rather than positional args, because
+    stdin is already taken by the password and `sh -s` would want it too.
+
+    SLEP's managed key is tried first; sshpass is only used when a password is the
+    only way in. Both paths still feed the password to the script for sudo."""
+    import shutil
+    keyfile = ""
+    try:
+        keyfile = infra_hypervisor_key(user=ssh_user).get("keyfile") or ""
+    except Exception:  # noqa: BLE001 - no managed key yet is not fatal; fall back to the password
+        keyfile = ""
+    remote = (env_prefix + "\n" + script) if env_prefix else script
+    common = ["-p", port, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+              "-o", "ConnectTimeout=15"]
+    attempts = []
+    if keyfile and os.path.exists(keyfile):
+        attempts.append(["ssh", "-i", keyfile, "-o", "BatchMode=yes",
+                         "-o", "PreferredAuthentications=publickey"] + common
+                        + [f"{ssh_user}@{host}", remote])
+    if pw and shutil.which("sshpass"):
+        attempts.append(["sshpass", "-e", "ssh", "-o", "PreferredAuthentications=password",
+                         "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1"]
+                        + common + [f"{ssh_user}@{host}", remote])
+    if not attempts:
+        return False, "", ("No way in to the host: SLEP has no managed key on it yet and "
+                           + ("`sshpass` isn't installed on the SLEP host, so a password can't be used either."
+                              if pw else "no password was given. Install SLEP's key first, or supply a password."))
+    env = dict(os.environ)
+    if pw:
+        env["SSHPASS"] = pw
+    last = ""
+    for cmd in attempts:
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                               env=env, input=(pw + "\n") if pw else "\n")
+        except subprocess.TimeoutExpired:
+            return False, "", (f"Timed out after {timeout}s on {ssh_user}@{host}:{port}. "
+                               "Installing packages on a slow link can take a while — try again, "
+                               "or run it on the host directly.")
+        except Exception as e:  # noqa: BLE001
+            last = f"Couldn't run it: {e}"
+            continue
+        out = p.stdout or ""
+        if hypervisor.MARK in out:
+            # The script ran and reported. A non-zero exit just means it stopped at a
+            # failed step, which the steps themselves describe far better than rc.
+            return True, out, ""
+        last = (p.stderr or p.stdout or "").strip()
+        if pw:
+            last = last.replace(pw, "***")
+    return False, "", (last[:400] or "The host didn't run the script (check the user, password and port).")
+
+
+@app.post("/infra/hypervisor-provision")
+def infra_hypervisor_provision(request: Request, body: dict = Body(...), user: str = Depends(require_operator)):
+    """Make a remote Linux host into a KVM hypervisor, whatever distro it runs.
+
+    Installs qemu-kvm/libvirt/virtinst for the host's package family, starts the
+    daemon, puts the SSH account in the libvirt group, and defines + builds +
+    autostarts the default storage pool and network. Every step reports on its own,
+    so a host that gets five steps in tells you which one stopped it rather than
+    collapsing into one wall of output.
+
+    Idempotent: a host that is already a hypervisor reports 'already' throughout.
+    Refuses outright on a CPU with no hardware virtualisation — emulated VMs are
+    too slow to be worth building, so this says so instead of building one."""
+    host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_provision_vault_pw")
+    ok, out, err = _run_on_hypervisor(host, ssh_user, port, pw, hypervisor.PROVISION_SH, timeout=900)
+    if not ok:
+        return {"ok": False, "steps": [], "output": err}
+    steps = hypervisor.parse_steps(out)
+    failed = [s for s in steps if s["status"] == "failed"]
+    db.log_audit("hypervisor_provisioned", user,
+                 f"{ssh_user}@{host}:{port} — {len(steps)} steps, {len(failed)} failed")
+    return {"ok": not failed, "steps": steps,
+            "output": ("This host is a hypervisor now." if not failed
+                       else "Stopped at: " + ", ".join(s["label"] for s in failed))}
+
+
+@app.post("/infra/hypervisor-permissions")
+def infra_hypervisor_permissions(request: Request, body: dict = Body(...), user: str = Depends(current_user)):
+    """Report why a VM can't open its own disk.
+
+    The failure this answers, verbatim from a host:
+
+        qemu-system-x86_64: -blockdev {...,"filename":"/var/lib/libvirt/images/
+        arch-base.qcow2","node-name":"libvirt-3-storage","auto-read-only":true,...}:
+        Could not open '...arch-base.qcow2': Permission denied
+
+    Note who fails: qemu-system-x86_64, not libvirtd. libvirtd is root and creates
+    the files perfectly; the VM process runs unprivileged and has to open its disk's
+    ENTIRE backing chain — and every VM here is a copy-on-write clone over one
+    shared base image. This probes as that process is really credentialed (its
+    qemu.conf user AND only its qemu.conf group, no supplementary groups) instead
+    of assuming the file modes mean what they look like."""
+    host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_perms_vault_pw")
+    pool = infra._one_line(str(body.get("pool_dir") or "/var/lib/libvirt/images")).strip()
+    if not pool.startswith("/") or "'" in pool or ".." in pool:
+        raise HTTPException(status_code=400, detail="That pool directory looks invalid.")
+    ok, out, err = _run_on_hypervisor(host, ssh_user, port, pw, hypervisor.DIAGNOSE_SH,
+                                      env_prefix=f"POOLDIR='{pool}'", timeout=120)
+    if not ok:
+        return {"ok": False, "steps": [], "output": err}
+    steps = hypervisor.parse_steps(out, hypervisor.PERM_STEP_LABELS)
+    failed = [s for s in steps if s["status"] == "failed"]
+    return {"ok": not failed, "steps": steps,
+            "output": ("Nothing wrong with the storage permissions on this host."
+                       if not failed else "Problems found: " + ", ".join(s["label"] for s in failed))}
+
+
+@app.post("/infra/hypervisor-fix-permissions")
+def infra_hypervisor_fix_permissions(request: Request, body: dict = Body(...), user: str = Depends(require_operator)):
+    """Fix the storage permissions the check above reports, on the host.
+
+    Makes the pool directory traversable (o+x — search only, the listing stays
+    private, which is what libvirt's own 0711 intends) and every volume readable by
+    the group qemu actually runs under. With `remember_owner` set, it also turns
+    that off: it is why this breaks AGAIN after working. remember_owner=1 (the
+    default) makes libvirt restore a file's original owner when a domain stops, so
+    stopping one VM hands the shared base image back to root:root while the others
+    still need it. That one needs a libvirt restart, which does not touch running
+    VMs — they are separate qemu processes — so it is opt-in and says what it did.
+
+    Every claim is verified by opening the files AS the VM process afterwards, not
+    by whether chmod returned 0."""
+    host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_fixperms_vault_pw")
+    pool = infra._one_line(str(body.get("pool_dir") or "/var/lib/libvirt/images")).strip()
+    if not pool.startswith("/") or "'" in pool or ".." in pool:
+        raise HTTPException(status_code=400, detail="That pool directory looks invalid.")
+    remember = "1" if body.get("set_remember_owner") else "0"
+    # AppArmor is ON by default here, unlike remember_owner. On a real host it was
+    # THE cause: every file permission was already correct and the kernel refused
+    # the open anyway, because the per-domain profile libvirt generates lists a
+    # VM's own disks and not the shared backing file underneath them. A button
+    # called "Fix permissions" that leaves the actual denial in place is not
+    # fixing permissions. The rule added is narrow (read + lock on this pool only)
+    # and the step says exactly what was written and where the backup is.
+    apparmor = "0" if body.get("fix_apparmor") is False else "1"
+    ok, out, err = _run_on_hypervisor(host, ssh_user, port, pw, hypervisor.REPAIR_SH,
+                                      env_prefix=(f"POOLDIR='{pool}'\nSET_REMEMBER='{remember}'"
+                                                  f"\nFIX_APPARMOR='{apparmor}'"),
+                                      timeout=180)
+    if not ok:
+        return {"ok": False, "steps": [], "output": err}
+    steps = hypervisor.parse_steps(out, hypervisor.PERM_STEP_LABELS)
+    failed = [s for s in steps if s["status"] == "failed"]
+    db.log_audit("hypervisor_perms_fixed", user,
+                 f"{ssh_user}@{host}:{port} {pool} remember_owner={remember} apparmor={apparmor} — {len(failed)} failed")
+    return {"ok": not failed, "steps": steps,
+            "output": ("Storage permissions are correct — verified by opening the volumes as the VM process."
+                       if not failed else "Still wrong: " + ", ".join(s["label"] for s in failed))}
+
+
+@app.post("/infra/hypervisor-why-no-ip")
+def infra_hypervisor_why_no_ip(request: Request, body: dict = Body(...), user: str = Depends(current_user)):
+    """Say why a VM never got an address, instead of listing five possibilities.
+
+    The failure this answers, verbatim from an apply:
+
+        Error: couldn't retrieve IP address of domain id: 7a1c...
+        Please check following: 1) is DHCP enabled ... 2) is there an IP address
+        ... 3) ... 4) ... 5) ...
+
+    All five suggestions were wrong. The VM had aborted in glibc before it ever
+    brought up a NIC:
+
+        Fatal glibc error: CPU does not support x86-64-v2
+
+    Nothing in SLEP could show that, because the generated domain's serial console
+    is a pty and a pty is not retained once the process is gone. What IS retained,
+    for every domain that ever started, is /var/log/libvirt/qemu/<name>.log --
+    qemu's own stderr. That is also where "Could not open ...qcow2: Permission
+    denied" appeared while the UI was still talking about DHCP.
+
+    So this reports, per domain: its state, whether the network has a lease for its
+    MAC, the error lines from that log, and any AppArmor/SELinux denial naming it --
+    then names the single most likely cause. Strictly read-only; it changes nothing
+    on the host."""
+    host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_whynoip_vault_pw")
+    # The domain name prefix and network come from the spec being edited. Both are
+    # interpolated into a single-quoted shell assignment, so they are validated
+    # rather than escaped: a quote or a backslash here would end the quoting.
+    prefix = infra._one_line(str(body.get("prefix") or "")).strip()
+    net = infra._one_line(str(body.get("network") or "default")).strip() or "default"
+    for label, val in (("name prefix", prefix), ("network", net)):
+        if val and not re.fullmatch(r"[A-Za-z0-9._\-]+", val):
+            raise HTTPException(status_code=400, detail=f"That {label} looks invalid.")
+    ok, out, err = _run_on_hypervisor(host, ssh_user, port, pw, hypervisor.WHY_NO_IP_SH,
+                                      env_prefix=f"PREFIX='{prefix}'\nNET='{net}'", timeout=120)
+    if not ok:
+        return {"ok": False, "steps": [], "output": err}
+    steps = hypervisor.parse_steps(out, hypervisor.BOOT_STEP_LABELS)
+    # The hint IS the answer; a red cross on it is the point, not a problem to count.
+    hint = next((st for st in steps if st["step"] == "hint"), None)
+    failed = [st for st in steps if st["status"] == "failed" and st["step"] != "hint"]
+    return {"ok": not failed,
+            "steps": steps,
+            "output": (hint["detail"] if hint else
+                       ("Nothing here explains it." if not failed else
+                        "Problems found: " + ", ".join(st["label"] for st in failed)))}
+
+
 @app.post("/infra/{project_id}/scaffold")
 def infra_scaffold(project_id: int, request: Request, body: dict = Body(...), user: str = Depends(current_user)):
     """Scaffold the next cadence stage into an infra project: 'configure' writes a
@@ -4097,7 +4672,30 @@ def infra_list(request: Request, user: str = Depends(current_user)):
         rows = [r for r in rows
                 if (db.get_project(r["project_id"]) or {}).get("org_id") in allowed
                 or (db.get_project(r["project_id"]) or {}).get("org_id") is None]
-    return {"infra": [_mask_infra(r) for r in rows]}
+    return {"infra": [_tf_age(_mask_infra(r)) for r in rows]}
+
+
+def _tf_age(row: dict) -> dict:
+    """Which generator wrote this project's Terraform, and what it is missing.
+
+    A project's .tf is written once at creation and then never touched by an
+    update, so a fix to the generator reaches new projects only. Nothing said so,
+    and an evening went into a VM that would not boot because its main.tf predated
+    the host-passthrough CPU -- which surfaces as the provider timing out on the
+    IP address, not as anything resembling a boot problem."""
+    row = dict(row)
+    row["tf_generator"] = None
+    row["tf_current"] = infra.TF_GENERATOR_VERSION
+    row["tf_missing"] = []
+    try:
+        main = db.project_dir(row["project_id"]) / "main.tf"
+        if main.is_file():
+            v = infra.tf_generator_version(main.read_text())
+            row["tf_generator"] = v
+            row["tf_missing"] = infra.tf_missing_changes(v)
+    except (OSError, UnicodeDecodeError):
+        pass    # unreadable .tf must never stop the list rendering
+    return row
 
 
 @app.get("/infra/{project_id}/options")

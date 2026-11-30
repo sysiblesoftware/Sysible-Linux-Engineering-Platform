@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react'
 import Editor from '@monaco-editor/react'
 import { api, getTheme } from '../api.js'
-import { Field, Modal, useErr } from '../ui.jsx'
+import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
 import { SNIPPET_GROUPS as ANSIBLE_SNIPPETS, PLAY_GROUPS } from '../ansibleSnippets.js'
 import CollectionsInstall from '../components/CollectionsInstall.jsx'
 import { SNIPPET_GROUPS as TERRAFORM_SNIPPETS } from '../terraformSnippets.js'
@@ -332,6 +332,63 @@ export default function Ide({ project, onBack, onRun, onInfraChanged, theme }) {
   useEffect(() => { if (project.openFile) open(project.openFile) }, [project.id])
 
   const open = async (p) => { const d = await api(`projects/${project.id}/file?path=${encodeURIComponent(p)}`); setPath(p); setContent(d.content); setSaved(true) }
+
+  // Ctrl-F across every file in the project. The tree said what existed; nothing
+  // said what was IN it, so finding where a variable was set meant opening each
+  // file and looking. Explicit (Enter / the button) rather than debounced: this
+  // walks the whole project server-side, and firing it per keystroke would mean a
+  // full tree scan for every letter of a word.
+  const [q, setQ] = useState('')
+  const [hits, setHits] = useState(null)        // null = not searching, {} = results
+  const [searching, setSearching] = useState(false)
+  const [sCase, setSCase] = useState(false)
+  const [sRegex, setSRegex] = useState(false)
+  const searchRef = useRef(null)
+  // Ctrl+Shift+F is the universal "find in files". Bound on the window because the
+  // focus is usually inside Monaco, which swallows its own key handling; Monaco
+  // itself leaves this chord free (it binds Ctrl+F for find-in-THIS-file).
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'F' || e.key === 'f')) {
+        e.preventDefault()
+        if (searchRef.current) { searchRef.current.focus(); searchRef.current.select() }
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
+  const runSearch = async () => {
+    if (!q.trim()) { setHits(null); return }
+    setSearching(true)
+    try {
+      const d = await api(`projects/${project.id}/search?q=${encodeURIComponent(q)}`
+        + `&case=${sCase ? 'true' : 'false'}&regex=${sRegex ? 'true' : 'false'}`)
+      setHits(d)
+    } catch (e) { setHits({ error: String(e.message || e), matches: [] }) }
+    finally { setSearching(false) }
+  }
+  // Jumping to a hit: the editor only has the new file's model AFTER content lands,
+  // so remember the line and reveal it once that render has happened. When the file
+  // is already open there is no re-render to wait for, so reveal straight away.
+  const pendingLine = useRef(null)
+  const revealLine = (n) => {
+    const ed = editorRef.current
+    if (!ed || !n) return false
+    try { ed.revealLineInCenter(n); ed.setPosition({ lineNumber: n, column: 1 }); ed.focus(); return true }
+    catch { return false }
+  }
+  const openAt = async (p, line) => {
+    if (p === path) { revealLine(line); return }
+    pendingLine.current = line
+    await open(p)
+  }
+  useEffect(() => {
+    if (pendingLine.current == null) return
+    const n = pendingLine.current
+    // One frame after the model is swapped in, or the reveal lands on the old one.
+    const t = setTimeout(() => { if (revealLine(n)) pendingLine.current = null }, 0)
+    return () => clearTimeout(t)
+  }, [path, content])
   // Open the project's ansible.cfg — the equivalent-of-ansible.cfg configuration
   // file. Seed it from SLEP's starter template on first use, then edit it like any
   // file (it's real ansible.cfg on disk that the runner reads at run time).
@@ -490,15 +547,55 @@ export default function Ide({ project, onBack, onRun, onInfraChanged, theme }) {
             title="Automatically save edits a moment after you stop typing">
             <input type="checkbox" checked={autosave} onChange={(e) => toggleAutosave(e.target.checked)} style={{ width: 'auto' }} /> Autosave
           </label>
-          <button className="ghost sm" title="Version control — commit, push, pull, branches" onClick={() => setGitOpen(true)}>⎇ Git</button>
+          <button className="ghost sm" title="Version control — commit, push, pull, branches" onClick={() => setGitOpen(true)}>⋔ Git</button>
           <div className="spacer" />
           <button className="ghost sm" title="Run several steps as one pipeline (build → configure → maintain)" onClick={() => setPipeOpen(true)}>Pipeline</button>
           <button className="primary sm" onClick={() => setRunOpen(true)}>Run</button>
         </div>
         <div className="tree">
           <div className="tree-h"><span>Explorer</span><button className="tree-h-btn" title="New file" onClick={() => setNewOpen(true)}>＋</button></div>
-          {tree.length === 0 && <div className="muted" style={{ padding: 6, fontSize: 12 }}>Empty project. Click “＋ New file” to start from a template — Ansible playbook or Terraform.</div>}
-          {tree.map((f) => {
+          <div className="tree-search">
+            <input ref={searchRef} value={q} placeholder="Search all files…  (Ctrl+Shift+F)"
+              onChange={(e) => { setQ(e.target.value); if (!e.target.value.trim()) setHits(null) }}
+              onKeyDown={(e) => { if (e.key === 'Enter') runSearch(); if (e.key === 'Escape') { setQ(''); setHits(null) } }} />
+            <div className="tree-search-opts">
+              <label title="Match upper and lower case exactly">
+                <input type="checkbox" checked={sCase} onChange={(e) => setSCase(e.target.checked)} />Aa</label>
+              <label title="Treat the search as a regular expression. Off, a dot means a dot.">
+                <input type="checkbox" checked={sRegex} onChange={(e) => setSRegex(e.target.checked)} />.*</label>
+              <button className="tree-h-btn" title="Search every file in this project"
+                      disabled={searching || !q.trim()} onClick={runSearch}>{searching ? '…' : 'Find'}</button>
+            </div>
+          </div>
+          {hits && (
+            <div className="tree-hits">
+              {hits.error
+                ? <div className="muted" style={{ padding: 6, fontSize: 12, color: 'var(--danger)' }}>{hits.error}</div>
+                : hits.matches.length === 0
+                  ? <div className="muted" style={{ padding: 6, fontSize: 12 }}>No match in {hits.files_searched} file(s).</div>
+                  : <>
+                      <div className="faint" style={{ padding: '4px 6px', fontSize: 11 }}>
+                        {hits.matches.length} match{hits.matches.length === 1 ? '' : 'es'} in{' '}
+                        {hits.files_with_matches} file{hits.files_with_matches === 1 ? '' : 's'}
+                        {hits.truncated ? ' — first 500 shown, narrow the search' : ''}
+                      </div>
+                      {hits.matches.map((m, i) => (
+                        <div key={i} className={'hit' + (m.path === path ? ' active' : '')}
+                             title={`${m.path}:${m.line}`} onClick={() => openAt(m.path, m.line)}>
+                          <div className="hit-where"><span className="hit-file">{m.path}</span>:{m.line}</div>
+                          <div className="hit-line">
+                            {m.clipped && <span className="faint">…</span>}
+                            {m.text.slice(0, m.col)}
+                            <mark>{m.text.slice(m.col, m.col + m.len)}</mark>
+                            {m.text.slice(m.col + m.len)}
+                          </div>
+                        </div>
+                      ))}
+                    </>}
+            </div>
+          )}
+          {!hits && tree.length === 0 && <div className="muted" style={{ padding: 6, fontSize: 12 }}>Empty project. Click “＋ New file” to start from a template — Ansible playbook or Terraform.</div>}
+          {!hits && tree.map((f) => {
             const depth = f.path.split('/').length - 1
             const base = f.path.split('/').pop()
             return (
@@ -732,7 +829,7 @@ function GitPanel({ project, onClose, onChanged }) {
   return (
     <Modal title={`Git — ${project.name}`} onClose={onClose} wide>
       <div className="row" style={{ gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-        <span className="pill">⎇ {st.branch}</span>
+        <span className="pill">⋔ {st.branch}</span>
         {st.ahead > 0 && <span className="pill" title="commits to push">↑ {st.ahead}</span>}
         {st.behind > 0 && <span className="pill" title="commits to pull">↓ {st.behind}</span>}
         <select value="" onChange={(e) => e.target.value && act('checkout', () => api(`${base}/checkout`, { method: 'POST', json: { branch: e.target.value } }))}>
@@ -784,7 +881,14 @@ function GitPanel({ project, onClose, onChanged }) {
         </div>
       </div>
 
-      {flash && <pre className="log" style={{ marginTop: 8, maxHeight: '18vh' }}>{flash}</pre>}
+      {flash && (
+        <>
+          <div className="row" style={{ marginTop: 8, justifyContent: 'flex-end' }}>
+            <CopyButton text={() => flash} label="Copy output" title="Copy this output" />
+          </div>
+          <pre className="log" style={{ marginTop: 4, maxHeight: '18vh' }}>{flash}</pre>
+        </>
+      )}
       {node}
     </Modal>
   )
@@ -1077,6 +1181,24 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
     target: (/\.ya?ml$/i.test(currentFile || '') ? currentFile : 'site.yml'),
     inventory_id: '', credential_id: '', tool: 'terraform',
     vars: '', becomePw: '', limit: '', startAt: '', controller_id: '', environment: '', ...over })
+  // A SAVED step arrives in the API's shape (extra_vars as an object, start_at_task,
+  // numeric ids); the editor works in its own (a "KEY=value per line" box, startAt,
+  // string ids for the <select>s). blank(s) alone spread the API shape straight over
+  // the defaults, so every per-step variable and --start-at-task silently vanished the
+  // moment a saved pipeline was opened -- and pressing Update wrote that emptied
+  // version back over the saved one. Normalise instead of spreading.
+  const fromSaved = (s) => {
+    const o = s || {}
+    const ev = o.extra_vars && typeof o.extra_vars === 'object' ? o.extra_vars : null
+    const id = (v) => (v === 0 || v ? String(v) : '')
+    return blank({ ...o,
+      vars: o.vars !== undefined ? o.vars
+        : (ev ? Object.keys(ev).map((k) => `${k}=${ev[k]}`).join('\n') : ''),
+      startAt: o.startAt !== undefined ? o.startAt : (o.start_at_task || ''),
+      becomePw: o.becomePw || '',   // the server strips become_password on save, by design
+      inventory_id: id(o.inventory_id), credential_id: id(o.credential_id),
+      controller_id: id(o.controller_id) })
+  }
   // Load a Controller's environments (for the Enroll step's Environment picker), cached
   // per controller so switching back doesn't refetch. Empty list on an older Controller.
   const loadEnvs = (cid) => {
@@ -1084,7 +1206,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
     api(`controllers/${cid}/environments`).then((d) => setEnvsByCtrl((m) => ({ ...m, [cid]: d.environments || [] })))
       .catch(() => setEnvsByCtrl((m) => ({ ...m, [cid]: [] })))
   }
-  const [steps, setSteps] = useState(initialSteps && initialSteps.length ? initialSteps.map((s) => blank(s)) : [blank()])
+  const [steps, setSteps] = useState(initialSteps && initialSteps.length ? initialSteps.map(fromSaved) : [blank()])
   // STEP ONE SHOULD MATCH WHAT THE PROJECT IS. A project that builds
   // infrastructure starts with apply -- a playbook run first targets hosts that
   // do not exist yet. Defaulting every pipeline to Ansible put a playbook step in
@@ -1096,6 +1218,32 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   // and an edit must not be second-guessed -- the ref starts false whenever
   // initialSteps came in, so re-opening or editing one is never touched.
   const freshPipeline = useRef(!(initialSteps && initialSteps.length))
+  // "I shouldn't have to build this pipeline every time." This dialog is where a
+  // pipeline actually gets built -- and until now the IDE's copy of it could neither
+  // load a saved sequence nor keep one, so the only way to re-run yesterday's build ->
+  // configure was to retype it step by step. Offer the project's saved pipelines here,
+  // and let this dialog save, wherever it was opened from.
+  const [saved, setSaved] = useState([])
+  const [editId, setEditId] = useState(saveId || null)
+  const [savedNote, setSavedNote] = useState('')
+  useEffect(() => {
+    if (!project?.id) return
+    api('pipelines')
+      .then((d) => setSaved((d.pipelines || []).filter((pl) => pl.project_id === project.id)))
+      .catch(() => setSaved([]))
+  }, [project?.id])
+  const loadSaved = (id) => {
+    setSavedNote('')
+    if (!id) { setEditId(null); return }
+    const pl = saved.find((x) => String(x.id) === String(id))
+    if (!pl) return
+    // A saved sequence is its author's. Never re-nudge it to a Terraform-first step.
+    freshPipeline.current = false
+    setSteps((pl.steps || []).length ? pl.steps.map(fromSaved) : [blank()])
+    setName(pl.name || '')
+    setStopOnFail(pl.stop_on_failure !== false)
+    setEditId(pl.id)
+  }
   const startWithTerraform = () => {
     if (!freshPipeline.current) return
     freshPipeline.current = false
@@ -1194,6 +1342,19 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   return (
     <Modal title="Run pipeline" onClose={onClose} wide>
       <div className="faint" style={{ fontSize: 12, marginBottom: 8 }}>Steps run one after another — a common pipeline is build (Terraform/OpenTofu) → configure (Ansible). Keeping hosts in that state afterwards is Sysible Baseline's job.</div>
+      {saved.length > 0 && (
+        <Field label="Start from a saved pipeline">
+          <select value={editId ? String(editId) : ''} onChange={(e) => loadSaved(e.target.value)}
+                  title="Load a sequence you already built instead of retyping it. Editing it here and pressing Update overwrites the saved one.">
+            <option value="">(build a new sequence)</option>
+            {saved.map((pl) => (
+              <option key={pl.id} value={pl.id}>
+                {pl.name} — {(pl.steps || []).length} step{(pl.steps || []).length === 1 ? '' : 's'}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
       <div className="pipe-scroll">
       <div className="pipe-inner">
       <div className="pipe-head">
@@ -1291,22 +1452,29 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
           Stop on first failure
         </label>
       </div>
-      {onSaved && (
-        <Field label="Save this sequence as (optional)">
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. web-tier full cadence" />
-        </Field>
-      )}
+      <Field label="Save this sequence as (optional)">
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. web-tier full cadence" />
+      </Field>
+      {savedNote && <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>{savedNote}</div>}
       {node}
       <div className="row">
-        {onSaved && (
-          <button className="ghost" disabled={!name.trim()} onClick={() => wrap(async () => {
+        <button className="ghost" disabled={!name.trim()}
+          title={editId ? 'Overwrite the saved pipeline with what is on screen'
+                        : 'Keep this sequence so you never have to build it again'}
+          onClick={() => wrap(async () => {
             const body = { project_id: project.id, name: name.trim(), steps: payloadOf(), stop_on_failure: stopOnFail }
-            const d = saveId
-              ? await api(`pipelines/${saveId}`, { method: 'PUT', json: body })
+            const d = editId
+              ? await api(`pipelines/${editId}`, { method: 'PUT', json: body })
               : await api('pipelines', { method: 'POST', json: body })
-            onClose(); onSaved(d.pipeline)
-          })}>💾 {saveId ? 'Update' : 'Save'}</button>
-        )}
+            const pl = d.pipeline
+            setSaved((s) => [pl, ...s.filter((x) => x.id !== pl.id)])
+            setEditId(pl.id)
+            // Opened from the Pipelines page, saving is the whole errand, so hand back
+            // and close. Opened from the IDE there is nowhere to hand back TO -- closing
+            // silently would look like nothing happened, so stay put and say so.
+            if (onSaved) { onClose(); onSaved(pl) }
+            else setSavedNote(`Saved as “${pl.name}” — it will be waiting under “Start from a saved pipeline” next time.`)
+          })}>💾 {editId ? 'Update' : 'Save'}</button>
         <div className="spacer" />
         <button className="primary" onClick={() => wrap(async () => {
           const d = await api('pipelines/run', { method: 'POST', json: { project_id: project.id, steps: payloadOf(), stop_on_failure: stopOnFail } })

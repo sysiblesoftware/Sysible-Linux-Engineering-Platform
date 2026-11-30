@@ -167,6 +167,48 @@ th{color:var(--muted);font-weight:600;font-size:12px}
 .run-split > .run-pane:last-child{padding-left:12px}
 .run-pane{min-width:0}
 .pane-title{font-size:11px;color:var(--muted);letter-spacing:.05em;text-transform:uppercase;margin:0 2px 6px}
+/* A pane heading that carries an action (Copy). The heading keeps its own margin
+   when used alone, so this only adjusts it inside the row. */
+.pane-title-row{display:flex;align-items:center;gap:8px;margin:0 2px 6px}
+
+/* Search across every file in the project (the IDE's Ctrl+Shift+F). The results
+   take the Explorer's place while a query is active -- the same column, so the
+   width an operator already chose is the width the results get. */
+/* A project whose generated Terraform predates a fix. Not an error -- the project
+   works, it just will not have changes made after it was created -- so it reads as
+   a notice rather than a failure, and says what regenerating would give it. */
+.tf-stale-row > td{padding-top:0}
+.tf-stale{border-left:3px solid var(--warn,#e0a83b);background:var(--panel2,#1c2128);
+  border-radius:0 6px 6px 0;padding:8px 10px;font-size:12.5px}
+.tf-stale ul{margin:6px 0;padding-left:18px}
+.tf-stale li{margin:3px 0}
+
+/* Which build this console is, in the rail foot beside the edition badge. Quiet
+   on purpose -- it is chrome -- but always present, because "is my fix deployed?"
+   had no answer on any screen and cost an evening twice over. */
+.build-chip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;
+  letter-spacing:.02em;color:var(--faint,#6f7d92);margin:4px 0 2px;cursor:help;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.build-chip.stale{color:var(--warn,#e0a83b)}
+
+.tree-search{padding:6px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:4px}
+.tree-search input[type=text],.tree-search input:not([type]){width:100%;font-size:12px;padding:4px 6px}
+.tree-search-opts{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--muted)}
+.tree-search-opts label{display:inline-flex;align-items:center;gap:3px;cursor:pointer;
+  font-family:ui-monospace,monospace}
+.tree-search-opts input[type=checkbox]{width:auto;margin:0}
+.tree-search-opts > .tree-h-btn{margin-left:auto}
+.tree-hits{overflow:auto}
+.hit{padding:4px 6px;cursor:pointer;border-left:2px solid transparent}
+.hit:hover{background:var(--panel2)}
+.hit.active{border-left-color:var(--accent)}
+.hit-where{font-size:10.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  direction:rtl;text-align:left}
+.hit-file{unicode-bidi:plaintext}
+.hit-line{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;
+  white-space:pre;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.hit-line mark{background:var(--accent);color:#000;border-radius:2px;padding:0 1px}
+.pane-title-row > .pane-title{margin:0;flex:1 1 auto}
 .run-scroll{max-height:74vh;overflow:auto}
 .run-pane .log{max-height:74vh;margin:0}
 /* SSH-action modals: controls on the left, live log on the right. */
@@ -309,6 +351,27 @@ label.fld{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--
 .pipe-body .faint{font-size:11px}
 .pipe-dot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
 .pipe-arrow{display:inline-flex;align-items:center;color:var(--faint)}
+
+/* ALIGNED MODE: when the stages are also shown as columns below, each tile has to
+   sit over its own column. It could not before -- the tiles were content-width and
+   wrapped, while the columns are flex:1 1 0 with min-width:210px -- so by the third
+   stage the tile was visibly left of its column.
+
+   Both rows are put on the SAME track here. A column is a 210px track with 12px of
+   padding each side; a tile is a 186px box with 12px of margin each side, which is
+   the same 210px track and the same content edges. The side padding and side
+   borders go, because 8px of padding would shift every tile by 8px relative to the
+   columns. The arrows stop being flex siblings (they would eat track width) and are
+   drawn in the 24px gutter between tiles instead. .stage-sync then scrolls both
+   rows as one, so they stay aligned when the pane is too narrow. */
+.stage-sync{overflow-x:auto}
+.stage-sync > .stage-row{overflow-x:visible}
+.pipe-flow.aligned{flex-wrap:nowrap;gap:0;padding:8px 0;border-left:0;border-right:0;
+  border-radius:0;margin-bottom:8px}
+.pipe-flow.aligned > .pipe-stage{position:relative;flex:1 1 0;min-width:186px;margin:0 12px}
+.pipe-flow.aligned > .pipe-stage + .pipe-stage::before{content:'\2192';position:absolute;
+  left:-16px;top:50%;transform:translateY(-50%);color:var(--faint);font-size:12px;
+  line-height:1;pointer-events:none}
 
 /* The whole pipeline in ONE window: every stage side by side as a column
    (Terraform → … → Enroll), so the entire run is visible at once instead of a

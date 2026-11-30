@@ -9,6 +9,7 @@ import Inventories from './views/Inventories.jsx'
 import Controllers from './views/Controllers.jsx'
 import Credentials from './views/Credentials.jsx'
 import JumpHosts from './views/JumpHosts.jsx'
+import Hypervisors from './views/Hypervisors.jsx'
 import Vault from './views/Vault.jsx'
 import Users from './views/Users.jsx'
 import Infrastructure from './views/Infrastructure.jsx'
@@ -34,6 +35,7 @@ const NAV = [
   { key: 'controllers', label: 'Controllers', icon: 'link', group: 'Reach' },
   { key: 'credentials', label: 'Credentials', icon: 'key' },
   { key: 'jumphosts', label: 'Jump Hosts', icon: 'jump' },
+  { key: 'hypervisors', label: 'Hypervisors', icon: 'hypervisor' },
   { key: 'vault', label: 'Variable Vault', icon: 'lock' },
   { key: 'templates', label: 'Job Templates', icon: 'template', group: 'Run' },
   { key: 'runs', label: 'Runs', icon: 'play' },
@@ -106,6 +108,7 @@ const ICONS = {
   bell: <><path d="M18 9a6 6 0 1 0-12 0c0 6-2 7-2 7h16s-2-1-2-7" /><path d="M10.5 20a2 2 0 0 0 3 0" /></>,
   cloud: <path d="M6.5 19a4.5 4.5 0 0 1-.5-8.97 6 6 0 0 1 11.64-1.36A4 4 0 0 1 17.5 19z" />,
   jump: <><circle cx="5" cy="18" r="2" /><circle cx="19" cy="18" r="2" /><path d="M5 16V9a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v7" /><path d="M12 6V3M9 5l3-2 3 2" /></>,
+  hypervisor: <><rect x="3" y="4" width="18" height="16" rx="2" /><rect x="6.5" y="7.5" width="4.5" height="3.5" rx="1" /><rect x="13" y="7.5" width="4.5" height="3.5" rx="1" /><rect x="6.5" y="13.5" width="4.5" height="3.5" rx="1" /><line x1="13" y1="15.25" x2="17.5" y2="15.25" /></>,
   org: <><rect x="4" y="3" width="7" height="18" rx="1" /><rect x="13" y="8" width="7" height="13" rx="1" /><line x1="7" y1="7" x2="7.01" y2="7" /><line x1="7" y1="11" x2="7.01" y2="11" /><line x1="16" y1="12" x2="16.01" y2="12" /></>,
 }
 
@@ -166,6 +169,15 @@ export default function App() {
   const atNav = (k) => view === k && !project && runId == null
   const initials = (username || 'AD').slice(0, 2).toUpperCase()
 
+  // WHICH SLEP IS THIS, RUNNING WHAT. Two questions that had no answer on any
+  // screen, and both cost an evening: a fix that had shipped four days earlier was
+  // reported missing (nothing could tell a stale image from a current one), and a
+  // Terraform apply quoted real line numbers out of a main.tf while the container
+  // being inspected had an empty projects directory -- two SLEPs, and neither said
+  // so. The chip answers the first at a glance and the second on hover.
+  const [build, setBuild] = useState(null)
+  useEffect(() => { api('version').then(setBuild).catch(() => setBuild({ unreachable: true })) }, [])
+
   return (
     <div className="shell">
       <aside className="rail">
@@ -195,6 +207,7 @@ export default function App() {
         </nav>
         <div className="rail-foot">
           <div className="ce-badge">Community Edition</div>
+          <BuildChip build={build} />
           <div className="account">
             <span className="avatar">{initials}</span>
             <div style={{ lineHeight: 1.2 }}>{username || 'admin'}<br /><span className="faint" style={{ fontSize: 12 }}>{roleName || 'operator'}</span></div>
@@ -214,6 +227,7 @@ export default function App() {
             : view === 'organizations' ? <Organizations />
             : view === 'projects' ? <Projects onOpen={setProject} onOpenRun={setRunId} />
               : view === 'inventories' ? <Inventories />
+                : view === 'hypervisors' ? <Hypervisors />
                 : view === 'infra' ? <Infrastructure onOpenProject={setProject} />
                 : view === 'pipelines' ? <Pipelines onOpenRun={setRunId} />
                 : view === 'templates' ? <Templates onOpenRun={setRunId} />
@@ -230,6 +244,37 @@ export default function App() {
     </div>
   )
 }
+
+
+// The build + instance chip. Deliberately small and quiet -- it is chrome -- but
+// its title carries the facts an operator needs when two instances disagree:
+// which data directory this console is really using and how many projects are in
+// it. "Restart needed" means someone pulled in the running directory and never
+// restarted, so the code on disk is not the code executing.
+function BuildChip({ build }) {
+  if (!build) return null
+  if (build.unreachable) {
+    return <div className="build-chip" title="Could not read this instance's build.">build unknown</div>
+  }
+  const label = build.rev ? `build ${build.rev}`
+    : build.commit_short ? `source ${build.commit_short}${build.dirty ? '+' : ''}`
+    : 'version unknown'
+  const lines = [
+    build.rev ? `Built from ${build.rev}` : null,
+    build.commit_short ? `Checkout ${build.commit_short}${build.branch ? ` on ${build.branch}` : ''}${build.dirty ? ' (uncommitted changes)' : ''}` : null,
+    !build.rev && !build.commit_short ? 'This image was built without a revision, so it cannot say which commit it is running.' : null,
+    build.data_dir ? `Data ${build.data_dir}` : null,
+    build.projects != null ? `${build.projects} project${build.projects === 1 ? '' : 's'}` : null,
+    build.host ? `Host ${build.host} (pid ${build.pid})` : null,
+    build.restart_needed ? 'The code on disk has moved since this process started — it was pulled here but never restarted.' : null,
+  ].filter(Boolean)
+  return (
+    <div className={'build-chip' + (build.restart_needed ? ' stale' : '')} title={lines.join('\n')}>
+      {build.restart_needed ? '\u25B2 ' : ''}{label}
+    </div>
+  )
+}
+
 
 function SsoSignIn() {
   // Accounts live in SLOP Administration; this instance has no login of its own.
