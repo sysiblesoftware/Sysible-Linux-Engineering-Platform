@@ -13,6 +13,12 @@ venv/
 # Node / frontend build
 node_modules/
 webgui/frontend/dist/
+# Any build output directory, not just the one name that existed when this file
+# was written. A debugging session produced webgui/frontend/dist-dev/ (an
+# unminified build, used to get a readable stack out of a React error) and
+# `git add -A` committed 94 files and 261,950 lines of Monaco language bundles
+# into the app, which then went out to the standalone repo on the next publish.
+webgui/frontend/dist-*/
 webgui/frontend/.vite/
 
 # Editors / OS
