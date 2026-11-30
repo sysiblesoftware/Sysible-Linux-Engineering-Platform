@@ -215,6 +215,14 @@ function WhyItEnded({ status, text, what }) {
 function AnsibleViz({ model, seedHosts, status, text }) {
   // Nothing parsed AND the run is over: there is no play to draw, so draw the
   // reason instead of a diagram of a run that never began.
+  // ABOVE THE EARLY RETURN BELOW, and deliberately so. A run that ended with
+  // nothing parsed returns WhyItEnded before reaching the rest of this function,
+  // so a hook placed after it runs on some renders and not others. React calls
+  // that "Rendered more hooks than during the previous render" (#310) and
+  // unmounts the whole tree -- a blank console, not a blank diagram. The same
+  // mistake below App()'s early returns is what took SLEP down after a publish;
+  // this one had not fired yet only because a run has to end badly first.
+  const [zoom, setZoom] = useState(1)
   const nothingRan = !model.tasks && !model.recap && !Object.keys(model.hosts || {}).length
   if (ENDED.has(status) && nothingRan) {
     return <WhyItEnded status={status} text={text} what="any task ran" />
@@ -224,7 +232,6 @@ function AnsibleViz({ model, seedHosts, status, text }) {
   const names = Array.from(new Set([...(seedHosts || []), ...Object.keys(model.hosts)])).sort()
   const hosts = names.map((n) => ({ name: n, ...(model.hosts[n] || { ok: 0, changed: 0, failed: 0, skipped: 0, unreachable: 0, last: 'pending' }) }))
   const recap = model.recap
-  const [zoom, setZoom] = useState(1)
   const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
 
   return (

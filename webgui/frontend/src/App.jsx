@@ -161,6 +161,26 @@ export default function App() {
     return () => window.removeEventListener('slep-logout', onLogout)
   }, [])
 
+  // WHICH SLEP IS THIS, RUNNING WHAT. Two questions that had no answer on any
+  // screen, and both cost an evening: a fix that had shipped four days earlier was
+  // reported missing (nothing could tell a stale image from a current one), and a
+  // Terraform apply quoted real line numbers out of a main.tf while the container
+  // being inspected had an empty projects directory -- two SLEPs, and neither said
+  // so. The chip answers the first at a glance and the second on hover.
+  //
+  // ABOVE THE EARLY RETURNS, and that is not tidiness. These two hooks sat BELOW
+  // them. The first render returns "Loading..." before reaching here, so they do
+  // not run; the moment /me resolves and `ready` and `authed` flip, execution
+  // carries past those returns and two hooks appear that were not there before.
+  // React calls that "Rendered more hooks than during the previous render"
+  // (error #310) and unmounts the WHOLE tree -- an empty root, a background and
+  // nothing else, with nothing in any server log, on every deployment, standalone
+  // and integrated alike. It needs a HEALTHY backend to fire, because the early
+  // returns have to stop firing first, so it looks least like a frontend fault
+  // exactly when it is one.
+  const [build, setBuild] = useState(null)
+  useEffect(() => { api('version').then(setBuild).catch(() => setBuild({ unreachable: true })) }, [])
+
   if (!ready) return <div className="center muted">Loading…</div>
   if (!authed && sso) return <SsoSignIn />
   if (!authed) return <Auth needSetup={needSetup} onAuthed={(u, r) => { setNeedSetup(false); setUsername(u); setRoleName(r); setAuthed(true) }} />
@@ -168,15 +188,6 @@ export default function App() {
   const go = (v) => { setView(v); setProject(null); setRunId(null); setSearchView(v) }
   const atNav = (k) => view === k && !project && runId == null
   const initials = (username || 'AD').slice(0, 2).toUpperCase()
-
-  // WHICH SLEP IS THIS, RUNNING WHAT. Two questions that had no answer on any
-  // screen, and both cost an evening: a fix that had shipped four days earlier was
-  // reported missing (nothing could tell a stale image from a current one), and a
-  // Terraform apply quoted real line numbers out of a main.tf while the container
-  // being inspected had an empty projects directory -- two SLEPs, and neither said
-  // so. The chip answers the first at a glance and the second on hover.
-  const [build, setBuild] = useState(null)
-  useEffect(() => { api('version').then(setBuild).catch(() => setBuild({ unreachable: true })) }, [])
 
   return (
     <div className="shell">
