@@ -1925,6 +1925,40 @@ def set_run_inventory(run_id, inventory_id):
 ACTIVE_RUN_STATES = ("queued", "running")
 
 
+def reconcile_orphaned_runs() -> list:
+    """Finish every run left in flight by a process that is gone. Returns their ids.
+
+    Called once at startup. Nothing else executes a run: the backend runs as a
+    single uvicorn process with no --workers, and a run is driven by a thread of
+    THAT process, with its child registered in an in-memory dict. So when this
+    function runs, a row still saying "queued" or "running" is by definition a row
+    whose executor died -- an update, a crash, a host reboot.
+
+    Until now nothing noticed. A run interrupted by `sysiblectl update` stayed
+    "running" for ever: the thread polling the stop flag was gone, the flag itself
+    lives in memory and came back empty, and the console offered a Stop button that
+    could not possibly do anything. Reported as "I accidently ran an update while
+    SLEP was running and now it's stuck. I clicked stop on this run and it didn't
+    work".
+
+    It is also what would make the one-run-at-a-time guard permanent rather than
+    protective: active_run_for_project() counts exactly these rows, so a single
+    interrupted run would have blocked every future run on that project with no way
+    back. The guard and this sweep belong in the same release.
+
+    Marked "failed", not "canceled": nobody chose it, and the log says so.
+    """
+    with _connect() as c:
+        rows = c.execute(
+            "SELECT id FROM runs WHERE status IN (?,?)", ACTIVE_RUN_STATES).fetchall()
+        ids = [r["id"] for r in rows]
+        if ids:
+            c.execute(
+                "UPDATE runs SET status='failed', finished=?, exit_code=COALESCE(exit_code,?) "
+                "WHERE status IN (?,?)", (_now(), 137, *ACTIVE_RUN_STATES))
+    return ids
+
+
 def active_run_for_project(project_id: int):
     """The project's run that is still in flight, or None.
 

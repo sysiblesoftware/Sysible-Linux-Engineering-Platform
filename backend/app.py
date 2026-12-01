@@ -2569,6 +2569,40 @@ def _strip_saved_pipeline_secrets(steps):
     return [{k: v for k, v in (s or {}).items() if k != "become_password"} for s in (steps or [])]
 
 
+@app.on_event("startup")
+def _finish_runs_orphaned_by_a_restart():
+    """A run cannot survive the process that was executing it.
+
+    The backend is one uvicorn process with no --workers, and a run is driven by a
+    thread of it whose child is registered in an in-memory dict, so at startup any
+    row still "queued" or "running" belongs to a process that is gone. Finishing
+    them here is what stops an interrupted update leaving a run "running" for ever
+    with a Stop button that cannot work -- and what keeps _assert_no_active_run
+    from making that state a permanent block on the project.
+    """
+    try:
+        ids = db.reconcile_orphaned_runs()
+    except Exception:  # noqa: BLE001 - never stop the service from starting
+        return
+    for rid in ids:
+        try:
+            path = db.run_log_path(rid)
+            with path.open("a") as log:
+                log.write("\n== interrupted: the SLEP service restarted while this run was in "
+                          "flight (an update, a crash, or a host reboot).\n"
+                          "== Nothing is executing it any more, so it is recorded as failed "
+                          "rather than left running. Re-run it when you are ready.\n")
+        except Exception:  # noqa: BLE001 - the status matters; the note is a courtesy
+            pass
+    if ids:
+        try:
+            db.log_audit("runs_reconciled", "system",
+                         f"{len(ids)} run(s) left in flight by a restart: "
+                         + ", ".join(f"#{i}" for i in ids[:20]))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _assert_no_active_run(project_id: int) -> None:
     """One run at a time per project.
 
