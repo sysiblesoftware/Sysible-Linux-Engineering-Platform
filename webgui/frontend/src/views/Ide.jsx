@@ -1458,9 +1458,16 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
       {savedNote && <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>{savedNote}</div>}
       {node}
       <div className="row">
+        {/* Disabled until the sequence has a name, because a saved sequence is found
+            by name. The field above it says "(optional)" -- true of RUNNING, not of
+            saving -- so the button read as simply broken ("the save button isn't
+            working"). A disabled control that does not say what it wants is a dead
+            control; both the tooltip and the note beside it now say it. */}
         <button className="ghost" disabled={!name.trim()}
-          title={editId ? 'Overwrite the saved pipeline with what is on screen'
-                        : 'Keep this sequence so you never have to build it again'}
+          title={!name.trim()
+                   ? 'Type a name in “Save this sequence as” above — a saved sequence is found by its name'
+                   : (editId ? 'Overwrite the saved pipeline with what is on screen'
+                             : 'Keep this sequence so you never have to build it again')}
           onClick={() => wrap(async () => {
             const body = { project_id: project.id, name: name.trim(), steps: payloadOf(), stop_on_failure: stopOnFail }
             const d = editId
@@ -1475,6 +1482,11 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
             if (onSaved) { onClose(); onSaved(pl) }
             else setSavedNote(`Saved as “${pl.name}” — it will be waiting under “Start from a saved pipeline” next time.`)
           })}>💾 {editId ? 'Update' : 'Save'}</button>
+        {!name.trim() && (
+          <span className="muted" style={{ fontSize: 12.5 }}>
+            ← name it above to save it. Running it needs no name.
+          </span>
+        )}
         <div className="spacer" />
         <button className="primary" onClick={() => wrap(async () => {
           const d = await api('pipelines/run', { method: 'POST', json: { project_id: project.id, steps: payloadOf(), stop_on_failure: stopOnFail } })

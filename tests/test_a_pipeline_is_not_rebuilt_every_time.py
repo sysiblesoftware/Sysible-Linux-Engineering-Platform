@@ -175,3 +175,51 @@ def test_every_live_call_site_is_accounted_for():
             sites.append(f.name)
     assert sorted(sites) == ["Ide.jsx", "Pipelines.jsx"], (
         "unexpected PipelineModal call sites %r -- check each can save and load" % (sites,))
+
+
+# ------------------------------------------- a disabled button must say what it wants
+
+def _code(src: str) -> str:
+    """JSX with comments stripped, so a match cannot land in prose.
+
+    Several tests in this suite have passed against an explanatory comment rather
+    than the code it described -- one of them for hours. A comment mentioning the
+    hint text is exactly what would satisfy the greps below while the operator
+    still sees a dead button.
+    """
+    src = re.sub(r"\{/\*.*?\*/\}", "", src, flags=re.S)
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    src = re.sub(r"(?<![:'\"])//[^\n]*", "", src)
+    return src
+
+
+def test_the_disabled_save_button_says_why_it_is_disabled():
+    """Reported as "the save button isn't working on pipeline through the project
+    view". It was not broken: Save is disabled until the sequence has a name, and
+    the field above it is labelled "(optional)" -- which is true of RUNNING and not
+    of saving. A disabled control that does not state its condition is
+    indistinguishable from a broken one, so the tooltip must change with the state
+    rather than describe only the enabled case."""
+    body = _code(_modal_body())
+    m = re.search(r"disabled=\{!name\.trim\(\)\}\s*\n\s*title=\{([^}]*)", body)
+    assert m, "the Save button's title is not conditional on the name being empty"
+    assert "!name.trim()" in m.group(1), \
+        "the tooltip does not change when Save is disabled: " + m.group(1)[:160]
+
+
+def test_an_empty_name_is_explained_beside_the_button():
+    """A tooltip needs a hover and a guess that one exists. The reason has to be
+    visible next to the control that is refusing to work."""
+    body = _code(_modal_body())
+    assert re.search(r"\{!name\.trim\(\)\s*&&\s*\(", body), \
+        "nothing is rendered beside Save when the sequence has no name"
+    assert "name it above to save it" in body, \
+        "the note beside Save does not say what to do"
+
+
+def test_running_is_never_gated_on_the_name():
+    """The name is genuinely optional for a run, which is why the field says so.
+    Gating Run on it would make the label right by making the dialog wrong."""
+    body = _code(_modal_body())
+    run = body[body.index('className="primary"'):]
+    assert "disabled" not in run[:220], "the Run button grew a disabled condition: " + run[:220]
