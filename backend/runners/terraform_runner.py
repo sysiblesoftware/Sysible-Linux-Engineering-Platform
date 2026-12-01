@@ -368,6 +368,111 @@ def _resolve_tool(choice: str) -> str:
     return "terraform" if have("terraform") else ("tofu" if have("tofu") else "terraform")
 
 
+def libvirt_node_capacity(uri: str):
+    """(cpus, memory_mb) the hypervisor actually has, or (0, 0) for don't-know.
+
+    `virsh nodeinfo` reports both, it is already how SLEP reads the host's
+    architecture, and it works for a local and a remote connection alike. 0 means
+    "could not be read" and callers must say nothing rather than guess -- a host
+    that cannot be probed right now is not a host that is known to be too small.
+    """
+    import re
+    import shutil
+    if not uri or not shutil.which("virsh"):
+        return 0, 0
+    try:
+        p = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", "nodeinfo"],
+                           capture_output=True, text=True, timeout=20)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    if p.returncode != 0:
+        return 0, 0
+    cpus = re.search(r"^CPU\(s\):\s*(\d+)", p.stdout, re.M)
+    mem = re.search(r"^Memory size:\s*(\d+)\s*KiB", p.stdout, re.M)
+    return (int(cpus.group(1)) if cpus else 0,
+            int(mem.group(1)) // 1024 if mem else 0)
+
+
+def _requested_footprint(project_id: int):
+    """(vms, memory_mb, vcpus) this project's main.tf will ask the hypervisor for.
+
+    Both generated shapes are handled: the single-image config writes one
+    libvirt_domain with `count = var.vm_count` and `memory = var.memory`, while a
+    multi-image config writes one domain PER image with literal count and memory.
+    Summing per block rather than reading one variable is what makes a four-distro
+    project report 4 x 2048 instead of 2048.
+    """
+    import re
+    try:
+        text = (db.project_dir(project_id) / "main.tf").read_text()
+    except OSError:
+        return 0, 0, 0
+
+    def _num(expr, fallback="0"):
+        expr = str(expr or "").strip().strip('"')
+        m = re.match(r"var\.([A-Za-z0-9_]+)$", expr)
+        if m:
+            expr = str(_tf_var_default(project_id, m.group(1), fallback)).strip().strip('"')
+        try:
+            return int(expr)
+        except (TypeError, ValueError):
+            return 0
+
+    def _field(blk, name, fallback="0"):
+        m = re.search(r"^\s*" + name + r"\s*=\s*([^\n#]+)", blk, re.M)
+        return _num(m.group(1) if m else fallback, fallback)
+
+    vms = mem = cpu = 0
+    for blk in re.split(r'(?=resource "libvirt_domain")', text):
+        if not blk.startswith('resource "libvirt_domain"'):
+            continue
+        n = _field(blk, "count", "1") or 1
+        vms += n
+        mem += n * _field(blk, "memory", "0")
+        cpu += n * _field(blk, "vcpu", "0")
+    return vms, mem, cpu
+
+
+def _warn_if_host_too_small(project_id: int, emit) -> None:
+    """Say the arithmetic BEFORE the base images download, not after the swapping.
+
+    SLEP planned four VMs at its 2048MB default against a host with 4096MB --
+    8GB asked of 4 -- downloaded four cloud images, built them, and never
+    mentioned it. The hypervisor in a lab is frequently the very box running SLOP,
+    so the platform's own containers are in that budget too. Reported as "massive
+    cpu and memory spikes".
+
+    A warning, not a refusal: memory overcommit is a legitimate configuration
+    (KSM, ballooning, VMs that idle), unlike the missing-KVM case next to this
+    which really does make a build pointless. But it is said loudly and early,
+    while the operator can still change the number.
+    """
+    uri = _libvirt_uri_for(project_id)
+    if not uri:
+        return
+    vms, want_mb, want_cpu = _requested_footprint(project_id)
+    if vms <= 0 or want_mb <= 0:
+        return
+    cpus, host_mb = libvirt_node_capacity(uri)
+    if host_mb <= 0:
+        return                       # unknown: say nothing rather than guess
+    emit(f"-- SLEP: this project asks the hypervisor for {vms} VM(s), "
+         f"{want_mb} MB of memory"
+         + (f" and {want_cpu} vCPU(s)" if want_cpu else "")
+         + f"; the host has {host_mb} MB"
+         + (f" and {cpus} core(s)" if cpus else "") + ".")
+    if want_mb > host_mb:
+        emit(f"!! The VMs want {want_mb} MB and the host has {host_mb} MB. KVM will start")
+        emit("!! them anyway and the host will then swap, which looks like the whole")
+        emit("!! machine hanging rather than like a VM problem -- and if this hypervisor is")
+        emit("!! also the box running SLOP, the platform is inside that budget too.")
+        emit("!! Lower Memory (MB) in Edit VMs, or build fewer at once. Continuing.")
+    elif cpus and want_cpu > cpus * 2:
+        emit(f"-- Note: {want_cpu} vCPU(s) across {cpus} core(s). CPU oversubscription only")
+        emit("-- slows VMs down, unlike memory, but cloud-init on all of them at once will")
+        emit("-- be slow.")
+
+
 def _auto_destroy_after_cancel(run: dict, tool: str, emit) -> None:
     """A canceled APPLY may have created partial infrastructure. Launch a Destroy run so
     the operator isn't left with orphaned/half-built VMs. It's a normal, visible run
@@ -441,6 +546,12 @@ def launch(run_id: int) -> None:
                 emit("!! don't wait on the base-image download first.")
                 db.set_run_status(run_id, "failed", exit_code=2, finished=int(time.time()))
                 return
+
+            # Say what this project is about to ask of the host, before the slow part.
+            try:
+                _warn_if_host_too_small(run["project_id"], emit)
+            except Exception:  # noqa: BLE001 - advisory only; never block an apply
+                pass
 
             # Preflight hardware virtualisation. A hypervisor without KVM accepts
             # every libvirt call perfectly happily -- it just runs each VM under TCG
