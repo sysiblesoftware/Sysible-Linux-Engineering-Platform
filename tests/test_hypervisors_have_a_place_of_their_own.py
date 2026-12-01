@@ -228,8 +228,13 @@ def test_the_record_survives_a_failed_prepare(view):
     provision = save.index("infra/hypervisor-provision")
     assert create < provision, \
         "the host is provisioned before it is saved — a prepare failure would lose the record"
-    assert "catch" in save[create:provision + 400], \
+    # Searched from the provision call to the end of the handler, not within a
+    # fixed number of characters of it: a +400 window broke the moment two lines
+    # were added between them, on a handler that still caught the error.
+    assert "catch" in save[provision:], \
         "a failed prepare is not caught, so it surfaces as though the add itself failed"
+    assert "setPrepRes({ ok: false" in save[provision:], \
+        "the failure is swallowed rather than shown as a failed prepare"
 
 
 def test_the_result_of_preparing_is_shown_rather_than_dismissed(view):
@@ -306,3 +311,29 @@ def test_the_port_cannot_be_a_word(view):
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
     assert re.search(r"setPort\(e\.target\.value\.replace\(/\[\^0-9\]/g", form), \
         "the Port field still accepts anything that can be typed"
+
+
+def test_preparing_comes_before_listing(view):
+    """Reported, with a screenshot of the dialog and the error it produced:
+    "You have to prepare the host before you can list the network and storage.
+    Why would this button make any sense".
+
+    It did not. The listing button sat ABOVE the prepare step, and the only thing
+    an unprepared host can answer with is
+    "failed to connect to the hypervisor ... Permission denied" -- which is what
+    the screenshot showed. Preparing is what CREATES the default network and pool,
+    so it has to come first."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    prepare = form.index("Prepare this host now")
+    listing = form.index("Refresh from the host")
+    assert prepare < listing, \
+        "the host can still be asked for its networks before anything has made them"
+
+
+def test_a_successful_prepare_fills_the_fields_itself(view):
+    """Having prepared the host, the pool and network now exist. Making the
+    operator go and press another button to discover what was just created is the
+    same question again."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert "if (pr && pr.ok) await listNetsPools()" in form, \
+        "preparing creates the pool and network and then does not read them back"

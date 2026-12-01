@@ -129,6 +129,28 @@ function HypervisorForm({ hv, onClose, onDone }) {
   const [prepRes, setPrepRes] = useState(null)
   const [saving, setSaving] = useState('')
 
+  // ASKING THE HOST WHAT IT HAS, in one place: the button below and the prepare
+  // step both need it. Preparing is what CREATES the default network and pool, so
+  // after a successful prepare this runs on its own -- reported as "You have to
+  // prepare the host before you can list the network and storage. Why would this
+  // button make any sense". It did not: it sat ABOVE the prepare step and the
+  // only thing an unprepared host can answer with is
+  // "failed to connect to the hypervisor ... Permission denied".
+  const listNetsPools = async (u) => {
+    const target = u || uri
+    if (!target) return
+    setDisc('busy'); setDiscNote('')
+    try {
+      const d = await api('infra/hypervisor-networks', { method: 'POST', json: { uri: target } })
+      setNets(d.networks || []); setPools(d.pools || [])
+      if (!(d.networks || []).length && !(d.pools || []).length) {
+        setDiscNote(d.output || 'Nothing to list yet — prepare the host first, then refresh.')
+      }
+    } catch (e) {
+      setDiscNote('Could not ask that host: ' + String(e.message || e))
+    } finally { setDisc('') }
+  }
+
   const uri = mode === 'local'
     ? 'qemu:///system'
     : (host.trim() ? `qemu+ssh://${username.trim() || 'root'}@${host.trim()}${port && port !== '22' ? ':' + port : ''}/system?no_verify=1` : '')
@@ -157,60 +179,6 @@ function HypervisorForm({ hv, onClose, onDone }) {
           </div>
         </>
       )}
-      {/* OFFER WHAT IS ACTUALLY THERE, rather than asking for a name typed blind.
-          Reported as "I can't select network or storage without the creation
-          function". /infra/hypervisor-networks already returns {networks, pools}
-          with {name, active} for each, and its own docstring says it exists "so
-          the wizard can offer what ACTUALLY exists as dropdowns" -- but only the
-          project wizard ever called it. This form asked for free text, so the two
-          commonest apply blockers (naming a network the host calls something else,
-          or one that is defined but inactive) were as easy to create here as ever.
-          Free text stays as the fallback: virsh may not be installed on the SLEP
-          host, and a host that has not been prepared yet has nothing to list. */}
-      <div className="row" style={{ gap: 10 }}>
-        <Field label="Network">
-          {nets.length ? (
-            <select value={network} onChange={(e) => setNetwork(e.target.value)}>
-              {nets.map((n) => (
-                <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
-              ))}
-            </select>
-          ) : (
-            <input value={network} onChange={(e) => setNetwork(e.target.value)} placeholder="default" />
-          )}
-        </Field>
-        <Field label="Storage pool">
-          {pools.length ? (
-            <select value={pool} onChange={(e) => setPool(e.target.value)}>
-              {pools.map((n) => (
-                <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
-              ))}
-            </select>
-          ) : (
-            <input value={pool} onChange={(e) => setPool(e.target.value)} placeholder="default" />
-          )}
-        </Field>
-      </div>
-      <div className="row" style={{ gap: 8, alignItems: 'center', marginTop: -2 }}>
-        <button className="ghost sm" disabled={!uri || disc === 'busy'} onClick={() => wrap(async () => {
-          setDisc('busy'); setDiscNote('')
-          try {
-            const d = await api('infra/hypervisor-networks', { method: 'POST', json: { uri } })
-            setNets(d.networks || []); setPools(d.pools || [])
-            if (!(d.networks || []).length && !(d.pools || []).length) {
-              setDiscNote(d.output || 'Nothing to list yet — prepare the host first, then try again.')
-            }
-          } catch (e) {
-            setDiscNote('Could not ask that host: ' + String(e.message || e))
-          } finally { setDisc('') }
-        })}>{disc === 'busy' ? 'Asking the host\u2026' : '\u{1F50E} List this host\u2019s networks & pools'}</button>
-        {(nets.length > 0 || pools.length > 0) && (
-          <span className="faint" style={{ fontSize: 11.5 }}>
-            {nets.length} network(s), {pools.length} pool(s) found.
-          </span>
-        )}
-      </div>
-      {discNote && <div className="faint" style={{ fontSize: 11.5, marginTop: 2 }}>{discNote}</div>}
       <Field label="Connection URI (assembled)">
         <input value={uri} readOnly style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, opacity: 0.85 }} />
       </Field>
@@ -280,6 +248,56 @@ function HypervisorForm({ hv, onClose, onDone }) {
           ))}
         </div>
       )}
+      {/* OFFER WHAT IS ACTUALLY THERE, rather than asking for a name typed blind.
+          Reported as "I can't select network or storage without the creation
+          function". /infra/hypervisor-networks already returns {networks, pools}
+          with {name, active} for each, and its own docstring says it exists "so
+          the wizard can offer what ACTUALLY exists as dropdowns" -- but only the
+          project wizard ever called it. This form asked for free text, so the two
+          commonest apply blockers (naming a network the host calls something else,
+          or one that is defined but inactive) were as easy to create here as ever.
+          Free text stays as the fallback: virsh may not be installed on the SLEP
+          host, and a host that has not been prepared yet has nothing to list. */}
+      <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
+        Preparing the host creates these, so they are filled in once it succeeds. For a host
+        that is already a hypervisor, refresh to list what it has.
+      </div>
+      <div className="row" style={{ gap: 10 }}>
+        <Field label="Network">
+          {nets.length ? (
+            <select value={network} onChange={(e) => setNetwork(e.target.value)}>
+              {nets.map((n) => (
+                <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
+              ))}
+            </select>
+          ) : (
+            <input value={network} onChange={(e) => setNetwork(e.target.value)} placeholder="default" />
+          )}
+        </Field>
+        <Field label="Storage pool">
+          {pools.length ? (
+            <select value={pool} onChange={(e) => setPool(e.target.value)}>
+              {pools.map((n) => (
+                <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
+              ))}
+            </select>
+          ) : (
+            <input value={pool} onChange={(e) => setPool(e.target.value)} placeholder="default" />
+          )}
+        </Field>
+      </div>
+      <div className="row" style={{ gap: 8, alignItems: 'center', marginTop: -2 }}>
+        <button className="ghost sm" disabled={!uri || disc === 'busy'}
+                onClick={() => wrap(() => listNetsPools())}>
+          {disc === 'busy' ? 'Asking the host\u2026' : '\u{1F504} Refresh from the host'}
+        </button>
+        {(nets.length > 0 || pools.length > 0) && (
+          <span className="faint" style={{ fontSize: 11.5 }}>
+            {nets.length} network(s), {pools.length} pool(s) found.
+          </span>
+        )}
+      </div>
+      {discNote && <div className="faint" style={{ fontSize: 11.5, marginTop: 2 }}>{discNote}</div>}
       {node}
       <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
         <button className="ghost sm" disabled={!!saving} onClick={onClose}>
@@ -308,10 +326,14 @@ function HypervisorForm({ hv, onClose, onDone }) {
             onDone({ keepOpen: true })
             setSaving('preparing')
             try {
-              setPrepRes(await api('infra/hypervisor-provision', {
+              const pr = await api('infra/hypervisor-provision', {
                 method: 'POST',
                 json: { hypervisor_id: created.id, password: prepPw.trim() },
-              }))
+              })
+              setPrepRes(pr)
+              // The pool and network now EXIST because preparing just made them,
+              // so fill the fields instead of leaving the operator to go and ask.
+              if (pr && pr.ok) await listNetsPools()
             } catch (e) {
               setPrepRes({ ok: false, steps: [],
                            output: 'Added, but preparing it failed: ' + String(e.message || e) })
