@@ -41,17 +41,63 @@ export default function Vault() {
   )
 }
 
+// A SECRET NAME IS A VARIABLE NAME, and the form used to let you type one that
+// could never work. Asked directly: "does this name have to be underscored if
+// it's two or more words". It does -- `{{ vault.sudo password }}` is not an
+// expression, it is `vault.sudo` followed by a stray word -- and every resolver
+// in the backend matches [A-Za-z0-9_.-]+, so a space cannot be referenced from
+// anywhere.
+//
+// The backend already refuses it (^[A-Za-z_][A-Za-z0-9_]*$). What it could not do
+// is stop the form ENDORSING the mistake first: the preview rendered
+// "{{ vault.sudo password }}" in the same confident mono as a valid one, and the
+// only correction arrived as a 400 after pressing Save. So the rule is stated
+// where the name is typed, the preview says when it cannot be used, and Save is
+// held until it can.
+const VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+// The same spelling the operator almost certainly meant, offered rather than
+// imposed: silently rewriting what someone typed into a name they then cannot
+// find is its own small betrayal.
+const suggestVarName = (s) => (s || '').trim().replace(/[^A-Za-z0-9_]+/g, '_')
+  .replace(/^_+|_+$/g, '').replace(/^(?=\d)/, 'v_')
+
 function AddSecret({ onClose, onDone }) {
   const [name, setName] = useState('')
   const [value, setValue] = useState('')
   const { wrap, node } = useErr()
+  const ok = VAR_RE.test(name)
+  const suggestion = !ok && name.trim() ? suggestVarName(name) : ''
   return (
     <Modal title="Add secret" onClose={onClose}>
       <Field label="Name (variable)"><input value={name} onChange={(e) => setName(e.target.value)} autoFocus placeholder="e.g. db_password" /></Field>
+      <div className="faint" style={{ fontSize: 11.5, marginTop: -4 }}>
+        One word: letters, digits and underscores, not starting with a digit. Two words
+        need an underscore — <span className="mono">sudo_password</span>, not
+        <span className="mono"> sudo password</span>.
+      </div>
       <Field label="Value"><textarea rows={4} value={value} onChange={(e) => setValue(e.target.value)} placeholder="the secret value" /></Field>
-      <div className="muted">Referenced in playbooks as <span className="mono">{'{{ vault.' + (name || 'NAME') + ' }}'}</span>. Encrypted at rest; you won’t see it again.</div>
+      {ok ? (
+        <div className="muted">Referenced in playbooks as <span className="mono">{'{{ vault.' + name + ' }}'}</span>. Encrypted at rest; you won’t see it again.</div>
+      ) : name.trim() ? (
+        <div style={{ color: 'var(--danger)', fontSize: 12.5 }}>
+          <span className="mono">{name}</span> cannot be referenced from a playbook.
+          {suggestion && (
+            <> Use <button className="ghost sm" style={{ padding: '0 6px' }}
+                           onClick={() => setName(suggestion)}>
+                 <span className="mono">{suggestion}</span>
+               </button> instead?</>
+          )}
+        </div>
+      ) : (
+        <div className="muted">Referenced in playbooks as <span className="mono">{'{{ vault.NAME }}'}</span>. Encrypted at rest; you won’t see it again.</div>
+      )}
       {node}
-      <button className="primary" onClick={() => wrap(async () => { await api('vault', { method: 'POST', json: { name, value } }); onDone() })}>Save</button>
+      <button className="primary" disabled={!ok || !value}
+        title={!name.trim() ? 'A name is required'
+               : (!ok ? 'The name must be a single variable-safe word'
+                      : (!value ? 'A value is required' : ''))}
+        onClick={() => wrap(async () => { await api('vault', { method: 'POST', json: { name, value } }); onDone() })}>Save</button>
     </Modal>
   )
 }
