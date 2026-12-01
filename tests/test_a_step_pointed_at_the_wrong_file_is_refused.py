@@ -138,3 +138,89 @@ def test_only_ansible_steps_are_judged():
     body = src[src.index("def _assert_runnable_playbook"):]
     body = body[:body.index("\ndef _dispatch_run")]
     assert 'if kind != "ansible":' in body and "return" in body
+
+
+# --------------------------------------------------------------------------
+# Saying WHY, and WHERE.
+#
+# The refusal used to read, in full: "<file> is not YAML, so ansible-playbook
+# cannot read it as a playbook. (Is this the right file? ...)". No line, no
+# column, no problem. Reported as "Why isn't this being seen as a yaml" against
+# a playbook whose visible first thirty lines were impeccable -- the operator
+# had been told only that we disagreed, and given nothing to act on. PyYAML
+# knew exactly what was wrong and exactly where; the handler discarded it.
+# --------------------------------------------------------------------------
+def test_the_refusal_names_the_line(tmp_path):
+    (tmp_path / "p.yaml").write_text(
+        "---\n- name: x\n  hosts: all\n  vars:\n    greeting: \"unclosed\n")
+    msg = why_not_a_playbook(tmp_path, "p.yaml")
+    # PyYAML only notices at end of stream (line 6); the line to go and look at is
+    # where the quote opened, and both belong in the message.
+    assert msg and "line 6" in msg, msg
+    assert "began at line 5" in msg, msg
+
+
+def test_the_refusal_quotes_the_parsers_own_complaint(tmp_path):
+    """A tab is the classic one, and 'found character that cannot start any
+    token' is the only sentence that leads anywhere."""
+    (tmp_path / "p.yaml").write_text("---\n- name: x\n  hosts: all\n  tasks:\n\t- a\n")
+    msg = why_not_a_playbook(tmp_path, "p.yaml")
+    assert msg and "cannot start any token" in msg, msg
+    assert "line 5" in msg, msg
+
+
+def test_a_second_document_is_explained_in_words(tmp_path):
+    """The one shape that IS valid YAML and still not a playbook. PyYAML says
+    'expected a single document in the stream', which means nothing to someone
+    who has not met it; the file has to be described instead."""
+    (tmp_path / "p.yaml").write_text(
+        "---\n- name: one\n  hosts: all\n---\n- name: two\n  hosts: all\n")
+    msg = why_not_a_playbook(tmp_path, "p.yaml")
+    assert msg and "more than one YAML document" in msg, msg
+    assert "---" in msg, msg
+    assert "expected a single document" not in msg, "raw parser jargon leaked: " + msg
+
+
+def test_the_old_contentless_wording_is_gone(tmp_path):
+    """Guards the regression directly: the message must not be the bare
+    'is not YAML' sentence again, with nothing an operator can use."""
+    (tmp_path / "p.yaml").write_text("---\n- name: x\n  hosts: all\n  v: \"oops\n")
+    msg = why_not_a_playbook(tmp_path, "p.yaml")
+    assert msg
+    assert "is not YAML, so ansible-playbook cannot read it" not in msg, msg
+    assert any(w in msg for w in ("line ", "column ")), msg
+
+
+def test_a_copy_task_with_jinja_and_an_octal_mode_is_fine(tmp_path):
+    """The exact tail of the reported file. It parses; the fault was elsewhere,
+    and a check that flagged this would be the false positive worth fearing."""
+    (tmp_path / "p.yaml").write_text(
+        "---\n"
+        "- name: Configure hosts\n"
+        "  hosts: all\n"
+        "  become: true\n"
+        "  tasks:\n"
+        "    - name: Create index.html with welcome message\n"
+        "      ansible.builtin.copy:\n"
+        '        content: "Welcome to {{ ansible_hostname }}\\n"\n'
+        "        dest: /var/www/html/index.html\n"
+        "        owner: root\n"
+        "        group: root\n"
+        "        mode: '0644'\n")
+    assert why_not_a_playbook(tmp_path, "p.yaml") is None
+
+
+def test_a_flow_mapping_inside_a_block_is_fine(tmp_path):
+    """`- ansible.builtin.package: { name: chrony, state: present }`, also from
+    the reported file."""
+    (tmp_path / "p.yaml").write_text(
+        "---\n"
+        "- name: Configure hosts\n"
+        "  hosts: all\n"
+        "  tasks:\n"
+        "    - name: Install and enable chrony\n"
+        "      block:\n"
+        "        - ansible.builtin.package: { name: chrony, state: present }\n"
+        "        - ansible.builtin.service: { name: chronyd, state: started, enabled: true }\n"
+        "      become: true\n")
+    assert why_not_a_playbook(tmp_path, "p.yaml") is None

@@ -65,6 +65,54 @@ _TolerantLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
 _TolerantLoader.add_multi_constructor("tag:", lambda loader, suffix, node: None)
 
 
+def _why_the_yaml_will_not_parse(target: str, e) -> str:
+    """The parser's own complaint, WITH the line and column.
+
+    The message here used to be "<file> is not YAML, so ansible-playbook cannot
+    read it as a playbook" and nothing else. That is unactionable: it names no
+    line, no column and no problem, so an operator looking at a file that is
+    plainly full of YAML has been told only that we disagree. It was reported
+    exactly that way -- "Why isn't this being seen as a yaml" -- about a playbook
+    whose first thirty lines are impeccable. PyYAML knew precisely what was wrong
+    and where; this function stopped throwing that away.
+
+    Two details earned their keep:
+
+      * The sentence can live in EITHER field. For a second document PyYAML puts
+        "expected a single document in the stream" in `context` and "but found
+        another document" in `problem`, so matching on `problem` alone missed the
+        one case most worth explaining in words.
+
+      * `problem_mark` is not always the useful line. An unclosed quote or
+        bracket is only detected at end of stream, so it reports the LAST line of
+        the file while `context_mark` holds the line the construct opened on --
+        which is the one to go and look at. When they differ, say both.
+    """
+    problem = (getattr(e, "problem", "") or "").strip()
+    context = (getattr(e, "context", "") or "").strip()
+    detail = "; ".join(x for x in (context, problem) if x)
+
+    pm = getattr(e, "problem_mark", None)
+    cm = getattr(e, "context_mark", None)
+    mark = pm if pm is not None else cm
+    where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark is not None else ""
+
+    if "expected a single document" in detail:
+        # context_mark here is where the FIRST document started, which is not
+        # unclosed and must not be described as such.
+        return (f"{target!r} contains more than one YAML document -- a second '---' "
+                f"starts another one{where}. A playbook is a single document holding "
+                f"one list of plays, so remove the extra '---' or split the file.")
+
+    if pm is not None and cm is not None and cm.line != pm.line:
+        where += f" (what began at line {cm.line + 1} is never closed)"
+
+    return (f"{target!r} could not be parsed as YAML{where}"
+            + (f": {detail}." if detail else ".")
+            + " ansible-playbook would stop at the same place. (If this is not the "
+              "file you meant, an Ansible step's target is the playbook to run.)")
+
+
 def why_not_a_playbook(workdir, target: str):
     """A sentence saying why `target` cannot be a playbook, or None.
 
@@ -108,10 +156,8 @@ def why_not_a_playbook(workdir, target: str):
         return f"{target!r} is empty."
     try:
         doc = _yaml.load(raw, Loader=_TolerantLoader)
-    except _yaml.YAMLError:
-        return (f"{target!r} is not YAML, so ansible-playbook cannot read it as a "
-                f"playbook. (Is this the right file? An Ansible step's target is "
-                f"the playbook to run.)")
+    except _yaml.YAMLError as e:
+        return _why_the_yaml_will_not_parse(target, e)
     if doc is None:
         return f"{target!r} has no content ansible-playbook can run."
     if not isinstance(doc, list):
