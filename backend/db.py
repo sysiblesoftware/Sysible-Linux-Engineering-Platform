@@ -1922,6 +1922,32 @@ def set_run_inventory(run_id, inventory_id):
         c.execute("UPDATE runs SET inventory_id=? WHERE id=?", (inventory_id, run_id))
 
 
+ACTIVE_RUN_STATES = ("queued", "running")
+
+
+def active_run_for_project(project_id: int):
+    """The project's run that is still in flight, or None.
+
+    "queued" counts, not just "running": _dispatch_pipeline creates every step's
+    run row up front so the whole sequence is visible immediately, so a pipeline
+    that has started has one running step and the rest queued. Checking only
+    "running" would let a second launch slip in beside a pipeline mid-sequence --
+    which is exactly the state that was observed:
+
+        #31-35  terraform -> terraform -> inventory -> ansible -> enroll  destroy  running
+        #30     terraform                                                 apply    running
+
+    An apply and a destroy on one project, 25 seconds apart, sharing one
+    terraform.tfstate.
+    """
+    with _connect() as c:
+        r = c.execute(
+            "SELECT id, kind, target, status, group_id, created FROM runs "
+            "WHERE project_id=? AND status IN (?,?) ORDER BY id LIMIT 1",
+            (project_id, *ACTIVE_RUN_STATES)).fetchone()
+        return dict(r) if r else None
+
+
 def get_run(run_id: int):
     with _connect() as c:
         r = c.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()

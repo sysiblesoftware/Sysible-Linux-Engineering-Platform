@@ -2494,6 +2494,7 @@ def _dispatch_run(project, kind, target, inventory_id, credential_id, extra_vars
     manual /runs route and the scheduler. Returns the run id. `become_password` is
     a transient per-run sudo password — stashed in memory, never persisted.
     `tf_tool` picks Terraform vs OpenTofu ('terraform' | 'tofu') for terraform runs."""
+    _assert_no_active_run(project["id"])
     # Cross-tenant guard (works for every caller, incl. the scheduler): the credential
     # and inventory a run uses must belong to the PROJECT's org (or be legacy-unowned).
     # Otherwise an operator could run their own project with another org's credential
@@ -2568,6 +2569,39 @@ def _strip_saved_pipeline_secrets(steps):
     return [{k: v for k, v in (s or {}).items() if k != "become_password"} for s in (steps or [])]
 
 
+def _assert_no_active_run(project_id: int) -> None:
+    """One run at a time per project.
+
+    Nothing enforced this. A project could have an `apply` and a five-step
+    sequence ending in `destroy` running simultaneously -- observed, 25 seconds
+    apart -- and both drive terraform against ONE terraform.tfstate in one
+    workdir. The best case is a lock fight; the realistic case is a state file
+    describing VMs that no longer exist, or VMs the state has forgotten, after
+    which neither apply nor destroy can put it right without hand-editing.
+
+    It is also simply a lot of machine: two terraform runs, four cloud-inits and
+    the platform's own containers on one host is how a 2-core box stops answering.
+
+    Scoped to the project, not the installation, because two unrelated projects
+    share no state and parallelism between them is the point of the product. The
+    scheduler shares this path: a schedule that fires while a run is in flight is
+    recorded as errored by the loop that calls it, rather than starting a second
+    one.
+    """
+    act = db.active_run_for_project(project_id)
+    if not act:
+        return
+    what = " ".join(x for x in (act.get("kind"), act.get("target")) if x).strip()
+    seq = " of a running sequence" if act.get("group_id") else ""
+    raise HTTPException(
+        status_code=409,
+        detail=(f"Run #{act['id']} ({what}) is still {act['status']}{seq} on this project. "
+                f"SLEP runs one at a time per project: wait for it, or stop it under Runs, "
+                f"then start this. Two Terraform runs on one project share a single state "
+                f"file, so an apply and a destroy at once can leave it describing VMs that "
+                f"do not exist."))
+
+
 def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
     """Run an ordered list of steps in succession. Every step becomes a normal run
     row (queued up front so the whole sequence is visible immediately), sharing one
@@ -2575,6 +2609,7 @@ def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
     on a single background thread; if a step doesn't succeed and stop_on_failure is
     set, the remaining queued steps are canceled. Returns (run_ids, group_id)."""
     from .runners import ansible_runner
+    _assert_no_active_run(project["id"])
     group_id = secrets.token_hex(8)
     prepared = []
     _porg = project.get("org_id")
