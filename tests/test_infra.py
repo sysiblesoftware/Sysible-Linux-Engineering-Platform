@@ -254,9 +254,57 @@ def test_enroll_default_installs_agents(client, monkeypatch):
         stderr = ""
     monkeypatch.setattr(appmod.subprocess, "run", lambda *a, **k: Out())
 
+    # THIS TEST USED TO ASSERT enrolled == 2 against a Controller it had itself
+    # stubbed to return {"agents": []} -- i.e. it encoded the bug: installing the
+    # agent was counted as enrolling it. That is exactly what shipped, and what
+    # printed "Enrolled 4/4 ... exit code 0" next to a dashboard reading "0 agents
+    # enrolled". Installing is now reported as installing.
+    monkeypatch.setattr(appmod, "_ENROLL_CONFIRM_SECONDS", 0.2)
+    monkeypatch.setattr(appmod, "_ENROLL_POLL_SECONDS", 0.01)
     d = client.post(f"/infra/{pid}/enroll").json()
-    assert d["enrolled"] == 2 and d["total"] == 2
+    assert d["installed"] == 2 and d["total"] == 2
+    assert d["enrolled"] == 0, "an agent the Controller does not list is not enrolled"
+    assert all(not h["ok"] for h in d["results"])
+    assert all("does not list it" in h["detail"] for h in d["results"]), d["results"]
     assert len(fetched) == 2   # a fresh one-time bundle per host
+
+
+def test_enroll_counts_only_what_the_controller_lists(client, monkeypatch):
+    """The other half: once the Controller reports the agents, they count.
+
+    Same setup as above with one difference -- /agents answers with the two hosts --
+    so this pins the confirmation to the Controller's own listing rather than to the
+    installer's exit status."""
+    import backend.controller_import as ci
+    import backend.app as appmod
+    monkeypatch.setattr(ci.requests, "get", lambda url, **k: Resp(200, {"agents": [
+        {"hostname": "web-1", "ip": "10.0.0.11"},
+        {"hostname": "web-2", "ip": "10.0.0.12"},
+    ]}))
+    cid = client.post("/controllers", json={"name": "Prod3", "base_url": "http://ctrl:9000", "api_key": "K"}).json()["controller"]["id"]
+    monkeypatch.setattr(ci, "get_controller_key", lambda url, key, **kw: "ssh-ed25519 CTRL")
+    pid = client.post("/infra", json={"name": "fleet3", "provider": "aws",
+                                     "options": {"count": 2, "name_prefix": "web", "ssh_user": "ubuntu"},
+                                     "controller_id": cid}).json()["project_id"]
+    monkeypatch.setattr(appmod, "_infra_applied_hosts",
+                        lambda p: [{"name": "web-1", "ip": "10.0.0.11", "user": "ubuntu"},
+                                   {"name": "web-2", "ip": "10.0.0.12", "user": "ubuntu"}])
+    monkeypatch.setattr(appmod.keydist, "managed_key_path", lambda: "/data/mk")
+    monkeypatch.setattr(ci, "fetch_agent_bundle", lambda url, key, **kw: b"PKzip")
+
+    class Out:
+        returncode = 0
+        stdout = "SLEP_AGENT_OK\n"
+        stderr = ""
+    monkeypatch.setattr(appmod.subprocess, "run", lambda *a, **k: Out())
+    # Short window: confirmation should land on the FIRST poll, so if the matching
+    # ever breaks this fails in a moment instead of hanging for the real timeout.
+    monkeypatch.setattr(appmod, "_ENROLL_CONFIRM_SECONDS", 0.2)
+    monkeypatch.setattr(appmod, "_ENROLL_POLL_SECONDS", 0.01)
+
+    d = client.post(f"/infra/{pid}/enroll").json()
+    assert d["enrolled"] == 2 and d["installed"] == 2 and d["total"] == 2
+    assert all(h["ok"] and h.get("enrolled") for h in d["results"]), d["results"]
 
 
 def test_enroll_without_controller_400(client):

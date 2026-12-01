@@ -626,10 +626,15 @@ def test_connection(controller_url: str, api_key: str):
 
 @_accepts_cert
 def fetch_hosts(controller_url: str, api_key: str):
-    """Return the Controller's hosts as a normalized, importable list WITHOUT
-    writing anything — the console shows this so the operator can pick which hosts
-    go into which inventory. Each entry:
+    """The Controller's hosts, normalized, WITHOUT writing anything — the console
+    shows this so the operator can pick which hosts go into which inventory.
+
+    Returns {"hosts": [...], "errors": [...]}, NOT a bare list: this said "list"
+    for long enough that a caller iterated the dict, read every agent as the
+    string "hosts", and silently confirmed nothing. Each entry of "hosts" is:
       {name, address, groups, source: 'agent'|'ssh', variables}
+    and "errors" carries the per-section failures (e.g. an older Controller with
+    no /remote/hosts), which are deliberately not fatal.
     Raises ControllerImportError only if it can't reach/authenticate at all."""
     if not api_key:
         raise ControllerImportError("Controller API key is required.")

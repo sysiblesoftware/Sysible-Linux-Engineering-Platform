@@ -2701,6 +2701,14 @@ def _run_enroll_step(run_id: int, project, actor: str, controller_id=None, envir
         for h in out["results"]:
             emit(f"{'✓' if h['ok'] else '✗'} {h['name']} {h['ip']} — {h['detail']}")
         emit(f"\nEnrolled {out['enrolled']}/{out['total']} into {out['controller']}.")
+        # Print both numbers when they differ, so "installed" can never be read as
+        # "enrolled" again. The per-host lines above already say which is which.
+        _inst = out.get("installed", out["enrolled"])
+        if _inst != out["enrolled"]:
+            emit(f"   {_inst}/{out['total']} had the agent installed; "
+                 f"{_inst - out['enrolled']} of those have not registered. An agent "
+                 f"registers over the network AFTER it is installed, so a successful "
+                 f"install is not an enrolment.")
         ok = out["total"] > 0 and out["enrolled"] == out["total"]
         if out["total"] == 0:
             emit("!! No applied hosts to enroll — run Terraform apply earlier in the sequence.")
@@ -5953,6 +5961,95 @@ def _resolve_enroll_controller(project_id, controller_id=None):
     return meta, ctrl
 
 
+# How long to wait for an installed agent to actually appear on the Controller.
+# The poll exits the moment every host is confirmed, so a generous ceiling costs
+# nothing when enrolment works and only matters when it does not.
+_ENROLL_CONFIRM_SECONDS = 120
+_ENROLL_POLL_SECONDS = 5
+
+
+def _confirm_enrolled(ctrl: dict, results: list) -> str:
+    """Mark a host enrolled only once the Controller lists its agent.
+
+    INSTALLING THE AGENT IS NOT ENROLLING IT. The install step only proves that
+    run_agent.sh exited 0 on the VM; the agent registers with the Controller
+    afterwards, over the network, on its own schedule. So "it worked" and "it
+    installed and then never registered" are indistinguishable from the installer's
+    exit status -- and they were reported identically:
+
+        OK ubuntu-1 192.168.122.133 - agent installed - self-enrolling
+        ...
+        Enrolled 4/4 into Sysible Controller.
+        == finished: exit code 0 ==
+
+    against a Controller dashboard reading "0 agents enrolled". Four ticks, a
+    success summary and a zero exit code for work that had not happened: the word
+    "Enrolled" was printed over a number that counted installations.
+
+    So ask the Controller. fetch_hosts() reads its /agents endpoint -- the same
+    list the dashboard's counter comes from -- which makes this the one check that
+    cannot disagree with what the operator is looking at.
+
+    Matches on name OR address, because an agent registers under the hostname the
+    guest believes it has, which is not always the name Terraform gave the domain.
+
+    Returns the last error from reading the Controller, or '' if it read cleanly.
+    """
+    installed = [r for r in results if r.get("ok")]
+    if not installed:
+        return ""
+    seen_names: set = set()
+    seen_addrs: set = set()
+    last_err = ""
+
+    def _is_enrolled(r) -> bool:
+        return (str(r.get("name") or "").strip().lower() in seen_names
+                or str(r.get("ip") or "").strip() in seen_addrs)
+
+    deadline = time.monotonic() + _ENROLL_CONFIRM_SECONDS
+    while True:
+        try:
+            reply = _controller_call(ctrl, lambda c: controller_import.fetch_hosts(
+                ctrl["base_url"], ctrl["api_key"], cert_pem=c))
+            # fetch_hosts returns {"hosts": [...], "errors": [...]} -- NOT the bare
+            # list its docstring used to claim. Iterating the dict yields its keys,
+            # so the first version of this read every agent as the string "hosts"
+            # and confirmed nothing. Accept a bare list too, in case it ever becomes
+            # one, rather than depending on the shape a second time.
+            hosts = reply.get("hosts", []) if isinstance(reply, dict) else (reply or [])
+            last_err = ""
+            for h in hosts:
+                if str(h.get("source") or "") != "agent":
+                    continue
+                nm = str(h.get("name") or "").strip().lower()
+                ad = str(h.get("address") or "").strip()
+                if nm:
+                    seen_names.add(nm)
+                if ad:
+                    seen_addrs.add(ad)
+        except Exception as e:  # noqa: BLE001 - an unreadable Controller is a finding, not a crash
+            last_err = str(e)[:200]
+        if all(_is_enrolled(r) for r in installed) or time.monotonic() >= deadline:
+            break
+        time.sleep(_ENROLL_POLL_SECONDS)
+
+    for r in installed:
+        if _is_enrolled(r):
+            r["detail"] = "agent installed and enrolled"
+            r["enrolled"] = True
+        else:
+            r["ok"] = False
+            r["enrolled"] = False
+            r["detail"] = (
+                f"agent installed, but {ctrl['name']} still does not list it after "
+                f"{_ENROLL_CONFIRM_SECONDS}s"
+                + (f" - the Controller's agent list could not be read: {last_err}"
+                   if last_err else
+                   " - check `systemctl status sysible-agent` and its journal on the host")
+            )
+    return last_err
+
+
 def _fetch_agent_bundle_tofu(ctrl: dict, environment: str = "") -> bytes:
     """Download an agent bundle with the Controller's PINNED certificate.
 
@@ -6018,7 +6115,13 @@ def _enroll_infra_agents(project_id: int, controller_id=None, environment=None):
         detail = "agent installed — self-enrolling" if ok else keydist._err_line(r, bool(bastion))
         ok_n += 1 if ok else 0
         results.append({"name": nm, "ip": ip, "ok": ok, "detail": detail})
-    return {"results": results, "enrolled": ok_n, "total": len(hosts), "controller": ctrl["name"]}
+    # Everything above only proves the installer ran. Ask the Controller what it
+    # actually has before calling any of it enrolment.
+    _confirm_enrolled(ctrl, results)
+    return {"results": results,
+            "enrolled": sum(1 for r in results if r.get("ok")),
+            "installed": ok_n,
+            "total": len(hosts), "controller": ctrl["name"]}
 
 
 @app.post("/infra/{project_id}/enroll")
