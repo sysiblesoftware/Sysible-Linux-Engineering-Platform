@@ -93,3 +93,45 @@ def test_a_usable_address_is_still_accepted(client, no_ssh, host):
     assert r.status_code == 200, (
         f"{host} is a usable address and was refused: {r.text[:200]}")
     assert no_ssh, f"{host} was accepted but never handed to the ssh runner"
+
+
+# ---------------------------------------------------------------------------
+# THE ONE PLACE THE TWO CALLERS LEGITIMATELY DIFFER
+# ---------------------------------------------------------------------------
+# Consolidating the SSH-action check and the save check onto one rule was right
+# for the typo cases and wrong for exactly one: bare IPv6.
+#
+#   * the action endpoints hand the host to ssh as an ARGUMENT, and
+#     `ssh 2001:db8::1` is valid;
+#   * the save path embeds it in qemu+ssh://HOST/system, where a bare IPv6 cannot
+#     be told from host:port -- which is what brackets are for.
+#
+# Collapsing that away silently tightened the action path and broke a case this
+# file already asserted. It is a real difference, so it is explicit and pinned.
+
+def test_the_ssh_path_takes_a_bare_ipv6():
+    from backend.app import _host_problem
+    for addr in ("2001:db8::1", "::1", "fe80::1"):
+        assert _host_problem(addr, allow_bare_ipv6=True) == "", (
+            f"{addr} is a valid ssh target and was refused")
+
+
+def test_the_saved_record_wants_it_in_brackets():
+    """And says so, rather than "Invalid host" -- the operator has written a
+    perfectly good address in a form this field cannot store."""
+    from backend.app import _host_problem
+    msg = _host_problem("2001:db8::1")
+    assert msg, "a bare IPv6 would be stored in a URI that cannot express it"
+    assert "[2001:db8::1]" in msg, f"it does not show the spelling to use: {msg!r}"
+    assert _host_problem("[2001:db8::1]") == "", "the bracketed form is refused"
+
+
+def test_a_stray_dot_is_named_before_the_charset_complains():
+    """_RE_HOST also rejects a leading or trailing dot, but with the generic
+    message. "Invalid host" over a stray dot tells the operator nothing, so the
+    specific reason has to be checked first."""
+    from backend.app import _host_problem
+    for addr in (".10.0.0.1", "10.0.0.1.", ".example.com", "kvm1.example.com."):
+        msg = _host_problem(addr, allow_bare_ipv6=True)
+        assert "empty part" in msg, f"{addr} fell through to the generic message: {msg!r}"
+        assert addr in msg, f"the message does not quote the address: {msg!r}"

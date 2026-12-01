@@ -322,3 +322,43 @@ def test_the_refresh_is_retried_once_the_key_is_in():
     assert "await listNetsPools()" in form[i:i + 900], (
         "the key is installed and nothing re-asks the host, so the screen still "
         "shows the refusal that is no longer true")
+
+
+def test_a_malformed_address_is_flagged_at_the_field():
+    """"172..16.100.138" saved cleanly -- the empty-label rule had been added to
+    the SSH-action validator only, so the RECORD could still hold an address no
+    action could ever use, and the operator met it later as "Could not resolve
+    hostname". Then, reasonably, they went looking for a password.
+
+    The server is the one that decides; this is so the operator is told at the
+    field instead of after pressing Save."""
+    assert "const hostProblem = (h) =>" in INFRA or "const hostProblem = (h) =>" in VIEW, (
+        "nothing checks the address as it is typed")
+    assert "s.includes('..')" in VIEW, (
+        "a doubled dot is not caught in the form, so the first sign of it is an "
+        "ssh error against a saved record")
+    # THE WARNING MUST BE RENDERED, not merely computable. Asserting the helper
+    # exists passed with the block deleted from the JSX -- caught by reverting it.
+    assert "{hostProblem(host) && (" in CODE, (
+        "the check exists but nothing renders it, so the field stays silent")
+    assert "disabled={!!saving || !name.trim() || !uri || !!hostProblem(host)}" in VIEW, (
+        "Save is still offered for an address the server will refuse")
+
+
+def test_the_corrected_address_is_offered():
+    assert "const suggestHost = (h) =>" in VIEW, "the typo is named but not fixable in one click"
+    i = VIEW.index("const suggestHost")
+    body = VIEW[i:i + 400]
+    assert "replace(/\\.{2,}/g, '.')" in body, "a doubled dot is not collapsed"
+    assert "hostProblem(s) ? '' : s" in body, (
+        "a suggestion is offered without checking it is itself usable, so the "
+        "form can propose a fix the server would refuse")
+
+
+def test_ipv6_is_not_caught_by_the_doubled_dot_rule():
+    """IPv6 separates with ':' and '::'. A rule aimed at '..' must leave it be."""
+    i = VIEW.index("const hostProblem")
+    body = VIEW[i:i + 700]
+    assert "[0-9A-Fa-f:]+" in body, (
+        "bracketed IPv6 is not short-circuited, so the numeric-address branch may "
+        "reject a valid [fe80::1]")

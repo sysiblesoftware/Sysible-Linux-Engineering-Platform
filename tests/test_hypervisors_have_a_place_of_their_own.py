@@ -475,3 +475,44 @@ def test_the_password_never_reaches_argv():
     assert '"$SUDOPW"' not in sh.replace("printf '%s\\n' \"$SUDOPW\"", ""), (
         "the password is interpolated somewhere other than the stdin printf"
     )
+
+
+def test_the_connection_column_reads_as_a_connection(view):
+    """It printed the assembled URI raw --
+    qemu+ssh://sysible@172.16.100.135/system?no_verify=1 -- wrapped over two lines
+    in a table cell. Everything an operator wants from that column (which machine,
+    as whom, local or remote) was buried between a scheme, a path and a query
+    parameter that never change. Reported as: it "should not just have the uri
+    it's not professional".
+
+    The URI is still the truth. It stays on the row's title and in the Edit
+    dialog, which is the only place it can be changed."""
+    code = _code(view)
+    assert "describeConnection" in code, "the column still prints whatever is in uri"
+    assert "title={h.uri}" in code, (
+        "the exact URI is no longer reachable from the row at all, which trades "
+        "one problem for another")
+    assert "This machine" in code, "a local hypervisor still reads as a URI"
+    assert "over SSH" in code, "a remote hypervisor does not say how it is reached"
+
+
+def test_a_uri_this_ui_cannot_read_is_shown_not_mislabelled(view):
+    """Guessing at an unfamiliar scheme would be worse than printing it: a row
+    labelled "over SSH" that is not reached over SSH sends the operator to the
+    wrong place entirely."""
+    code = _code(view)
+    i = code.index("const describeConnection")
+    body = code[i:i + 1400]
+    assert "return { who: uri, how: '' }" in body, (
+        "an unrecognised URI is forced into one of the known shapes")
+
+
+def test_a_non_default_port_is_surfaced_and_22_is_not(view):
+    """Port 22 is noise in every row; anything else is the first thing to check
+    when a connection fails."""
+    code = _code(view)
+    i = code.index("const describeConnection")
+    body = code[i:i + 1400]
+    assert "port !== '22'" in body, (
+        "either every row carries a redundant ':22', or a host on a non-standard "
+        "port looks identical to one on 22")

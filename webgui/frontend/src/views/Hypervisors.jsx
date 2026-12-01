@@ -19,6 +19,70 @@ import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
 // host action -- and is never written down. Saving one would create a store of
 // SSH passwords to operator-chosen hosts, which is a much bigger thing than
 // saving some typing.
+// IS THIS ADDRESS USABLE? Mirrors _host_problem in the backend, which is the one
+// that decides -- this exists so the operator is told at the field instead of
+// after pressing Save.
+//
+// "172..16.100.138" was accepted by every charset check in the platform: it
+// starts alphanumeric, ends alphanumeric, and dots are legal in between. So it
+// saved, and every action against the record then failed with "Could not resolve
+// hostname", which reads as DNS being broken. Reported twice -- as the error not
+// clearing when the IP was corrected, and then as "there's no way to put in a
+// password", the operator reaching for a credential because nothing said the
+// address was the problem.
+const hostProblem = (h) => {
+  const s = (h || '').trim()
+  if (!s) return ''                                   // empty is "not yet", not "wrong"
+  if (/^\[[0-9A-Fa-f:]+\]$/.test(s)) return ''        // [IPv6], which uses :: not ..
+  if (s.includes('..') || s.startsWith('.') || s.endsWith('.')) {
+    return 'That address has an empty part (a doubled or stray dot).'
+  }
+  if (/^[0-9.]+$/.test(s)) {
+    const parts = s.split('.')
+    if (parts.length !== 4 || parts.some((p) => p === '' || Number(p) > 255)) {
+      return 'An IPv4 address is four numbers from 0 to 255, separated by single dots.'
+    }
+  }
+  return ''
+}
+
+// The address the operator almost certainly meant -- offered, never imposed.
+const suggestHost = (h) => {
+  const s = (h || '').trim().replace(/\.{2,}/g, '.').replace(/^\.+|\.+$/g, '')
+  return hostProblem(s) ? '' : s
+}
+
+// HOW THIS HOST IS REACHED, in words rather than in a URI.
+//
+// The Connection column printed the assembled URI raw --
+// "qemu+ssh://sysible@172.16.100.135/system?no_verify=1" -- wrapped across two
+// lines in a table. Everything an operator wants from that column (which machine,
+// as whom, local or remote) is in there, buried between a scheme, a path and a
+// query parameter that never change. Reported as: it "should not just have the
+// uri it's not professional".
+//
+// The URI is still the truth and is still available -- on the row's title and in
+// the Edit dialog, which is where it can be changed -- but the column now reads
+// as a description of a connection.
+const describeConnection = (hv) => {
+  const uri = String(hv.uri || '')
+  if (!uri) return { who: '—', how: 'no connection set' }
+  if (/^qemu:\/\/\//.test(uri)) {
+    return { who: 'This machine', how: 'local socket \u00b7 qemu:///system' }
+  }
+  const m = /^qemu\+ssh:\/\/(?:([^@/]+)@)?([^/:]+)(?::(\d+))?\//.exec(uri)
+  if (m) {
+    const port = m[3] || String(hv.port || 22)
+    return {
+      who: (m[1] || hv.username || 'root') + '@' + m[2],
+      how: 'over SSH' + (port !== '22' ? ' \u00b7 port ' + port : ''),
+    }
+  }
+  // Anything else is a URI this UI does not pretend to understand; show it
+  // rather than mislabel it.
+  return { who: uri, how: '' }
+}
+
 // Is this the host refusing our credentials, rather than any other failure?
 // Only this case has a remedy on the screen, so only this case may offer one --
 // an offer to install a key in answer to "network is unreachable" would be noise.
@@ -78,7 +142,19 @@ export default function Hypervisors() {
             {rows.map((h) => (
               <tr key={h.id}>
                 <td>{h.name}</td>
-                <td className="mono muted" style={{ maxWidth: 360, overflowWrap: 'anywhere' }}>{h.uri}</td>
+                <td style={{ maxWidth: 360 }} title={h.uri}>
+                  {(() => {
+                    const c = describeConnection(h)
+                    return (
+                      <>
+                        <div className="mono" style={{ overflowWrap: 'anywhere' }}>{c.who}</div>
+                        {c.how && (
+                          <div className="muted" style={{ fontSize: 11.5, marginTop: 1 }}>{c.how}</div>
+                        )}
+                      </>
+                    )
+                  })()}
+                </td>
                 <td className="muted">{h.network} / {h.pool}</td>
                 <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                   <button className="ghost sm" onClick={() => setManage(h)}>Manage</button>
@@ -197,6 +273,17 @@ function HypervisorForm({ hv, onClose, onDone }) {
       {mode === 'remote' && (
         <>
           <Field label="Host (address)"><input value={host} onChange={(e) => setHost(e.target.value)} placeholder="kvm-1.lan" /></Field>
+          {hostProblem(host) && (
+            <div style={{ color: 'var(--danger)', fontSize: 12, marginTop: -4 }}>
+              {hostProblem(host)}
+              {suggestHost(host) && (
+                <> Did you mean <button className="ghost sm" style={{ padding: '0 6px' }}
+                                        onClick={() => setHost(suggestHost(host))}>
+                     <span className="mono">{suggestHost(host)}</span>
+                   </button>?</>
+              )}
+            </div>
+          )}
           <div className="row" style={{ gap: 10 }}>
             <Field label="SSH username"><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="root" /></Field>
             {/* DIGITS ONLY. Typing a word here assembled
@@ -345,9 +432,10 @@ function HypervisorForm({ hv, onClose, onDone }) {
             live in Manage, next to the other four, so there is one place per job
             instead of two places that disagree about which address they act on. */}
         <button className="primary sm"
-                disabled={!!saving || !name.trim() || !uri}
+                disabled={!!saving || !name.trim() || !uri || !!hostProblem(host)}
                 title={!name.trim() ? 'A name is required'
-                                    : (!uri ? 'Set a host, or choose this machine' : '')}
+                                    : (!uri ? 'Set a host, or choose this machine'
+                                            : (hostProblem(host) || ''))}
                 onClick={() => wrap(async () => {
           const body = {
             name: name.trim(), uri, network: network.trim() || 'default', pool: pool.trim() || 'default',

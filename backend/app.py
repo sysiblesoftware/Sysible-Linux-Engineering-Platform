@@ -1521,9 +1521,11 @@ def hypervisors_create(request: Request, body: dict = Body(...),
     ssh_user = str(body.get("username") or "root").strip() or "root"
     port = body.get("port") or 22
     # host is optional: qemu:///system is the SLEP host itself and has no SSH target.
-    if host and not _valid_host(host):
-        raise HTTPException(status_code=400,
-                            detail="Invalid host — a hostname, IPv4, or [IPv6], no spaces.")
+    # The specific reason, not the generic one: "Invalid host" over a doubled dot
+    # tells the operator nothing they can act on, and this is the field where the
+    # typo is actually visible.
+    if host and _host_problem(host):
+        raise HTTPException(status_code=400, detail=_host_problem(host))
     if not _valid_user(ssh_user):
         raise HTTPException(status_code=400,
                             detail="Invalid username — letters, digits, . _ - (no leading '-').")
@@ -1558,8 +1560,8 @@ def hypervisors_update(hid: int, request: Request, body: dict = Body(...),
         fields["uri"] = _validate_libvirt_uri(body.get("uri"))
     if "host" in body:
         host = str(body.get("host") or "").strip()
-        if host and not _valid_host(host):
-            raise HTTPException(status_code=400, detail="Invalid host.")
+        if host and _host_problem(host):
+            raise HTTPException(status_code=400, detail=_host_problem(host))
         fields["host"] = host
     if "username" in body:
         ssh_user = str(body.get("username") or "root").strip() or "root"
@@ -1689,10 +1691,64 @@ def inventories(request: Request, project_id: int | None = None, user: str = Dep
 # option or a command. Validation happens at the INPUT boundary; renderers re-check.
 _RE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)$")
 _RE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+# Bare IPv6, unbracketed: at least one ':' and nothing but hex and colons. Used to
+# tell "that is an IPv6 address written without brackets" from "that is nonsense",
+# which are different messages and, for the SSH path, different outcomes.
+_RE_IPV6_BARE = re.compile(r"^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$")
+
+
+def _host_problem(s: str, allow_bare_ipv6: bool = False) -> str:
+    """'' if this address is usable, else why not -- in words that name the typo.
+
+    ONE RULE, ONE PLACE. The charset check accepts "172..16.100.138": it starts
+    alphanumeric, ends alphanumeric, and dots are legal in between. So a slipped
+    keystroke was a valid address to every validator here, it SAVED, and every
+    action against the record then failed with
+
+        ssh: Could not resolve hostname 172..16.100.138: Name or service not known
+
+    which reads as DNS being broken rather than as a typo. Reported twice: once as
+    the error not clearing when the IP was corrected, and again as "there's no way
+    to put in a password" -- the operator reaching for a credential because
+    nothing on screen said the address was the problem. The first fix added the
+    empty-label rule to the SSH-action validator ONLY, so the record could still
+    be saved with an address no action could ever use.
+
+    THE ONE PLACE THE TWO CALLERS LEGITIMATELY DIFFER is bare IPv6.
+    `ssh 2001:db8::1` is valid and the action endpoints hand the host straight to
+    ssh, so they pass allow_bare_ipv6=True. The SAVE path embeds it in
+    qemu+ssh://HOST/system, where a bare IPv6 cannot be told from a host:port --
+    which is what brackets are for -- so it keeps requiring [2001:db8::1].
+    Collapsing that difference away was wrong, and this says so rather than
+    quietly tightening the action path.
+    """
+    if not s:
+        return "A host is required."
+    # EMPTY LABELS FIRST. _RE_HOST rejects a leading or trailing dot too, but with
+    # the generic message -- and "Invalid host" over a stray dot tells the operator
+    # nothing they can act on. The specific reason has to win.
+    if ".." in s or s.startswith(".") or s.endswith("."):
+        return (f"{s} is not a usable address — it has an empty part "
+                f"(a doubled or stray dot). Check it for a typo.")
+    if _RE_IPV6_BARE.fullmatch(s):
+        if allow_bare_ipv6:
+            return ""
+        return (f"Write an IPv6 address in brackets — [{s}] — so it can go into a "
+                f"connection URI without being read as host:port.")
+    if s.startswith("-") or not _RE_HOST.fullmatch(s):
+        return "Invalid host — a hostname, IPv4, or [IPv6], no spaces."
+    # All digits and dots means an IPv4 address was intended: no host name can end
+    # in an all-numeric label.
+    if re.fullmatch(r"[0-9.]+", s):
+        parts = s.split(".")
+        if len(parts) != 4 or any(not p.isdigit() or int(p) > 255 for p in parts):
+            return (f"{s} is not a valid IP address. An IPv4 address is four "
+                    f"numbers from 0 to 255, separated by single dots.")
+    return ""
 
 
 def _valid_host(s: str) -> bool:
-    return bool(s) and not s.startswith("-") and bool(_RE_HOST.fullmatch(s))
+    return not _host_problem(s)
 
 
 def _valid_user(s: str) -> bool:
@@ -1833,9 +1889,18 @@ def _validate_bastion(bastion: str) -> str:
         host, port = m.group(1), m.group(2)
     if port and not (0 < int(port) <= 65535):
         raise HTTPException(status_code=400, detail="Invalid jump-host port.")
-    if not _valid_host(host):
-        raise HTTPException(status_code=400,
-                            detail="Invalid jump-host address — use a hostname, IPv4, or [IPv6], no spaces or special characters.")
+    # The SPECIFIC reason, the same as every other address field. This endpoint
+    # had its own octet check further down producing "not a valid IP"; once
+    # _host_problem learned that rule, the generic message above started firing
+    # first and the jump host was the one place left saying less than it knew.
+    # A bare IPv6 is allowed here: `rest` is split on :<port> above and the host
+    # is handed to ssh, not embedded in a URI.
+    _hp = _host_problem(host, allow_bare_ipv6=True)
+    if _hp:
+        raise HTTPException(
+            status_code=400,
+            detail=("Invalid jump-host address — " + _hp
+                    if _hp.startswith("Invalid host") else _hp))
     if re.fullmatch(r"\d+(\.\d+){3}", host):
         try:
             ipaddress.ip_address(host)
@@ -4386,32 +4451,11 @@ def _hypervisor_ssh_target(request: Request, body: dict, user: str, audit_tag: s
         body.setdefault("user", hv.get("username") or "root")
         body.setdefault("port", str(hv.get("port") or 22))
     host = infra._one_line(str(body.get("host") or "")).strip()
-    if host and not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]+", host):
-        raise HTTPException(status_code=400, detail="That host name/IP looks invalid.")
-    # A TYPO IS NOT A DNS PROBLEM. The charset check above passes "172..16.100.138"
-    # -- it is all legal characters -- so a slipped keystroke went all the way to
-    # ssh and came back as
-    #     ssh: Could not resolve hostname 172..16.100.138: Name or service not known
-    # which reads as a name-resolution fault on a correct address and sends an
-    # operator to check DNS. Reported from a real host, with the double dot plainly
-    # visible in the message and nobody looking at it.
-    #
-    # An empty label cannot be resolved by anything, so it is a typo with certainty.
-    # IPv6 is untouched: it separates with ':' and '::', never '..'.
-    if host and (".." in host or host.startswith(".") or host.endswith(".")):
-        raise HTTPException(
-            status_code=400,
-            detail=f"{host} is not a usable address — it has an empty part "
-                   f"(a doubled or stray dot). Check it for a typo.")
-    # All digits and dots means an IPv4 address was intended: no host name can end
-    # in an all-numeric label. Saying so here beats "Could not resolve hostname".
-    if host and re.fullmatch(r"[0-9.]+", host):
-        parts = host.split(".")
-        if len(parts) != 4 or any(not p.isdigit() or int(p) > 255 for p in parts):
-            raise HTTPException(
-                status_code=400,
-                detail=f"{host} is not a valid IP address. An IPv4 address is four "
-                       f"numbers from 0 to 255, separated by single dots.")
+    if host:
+        # allow_bare_ipv6: this host goes to ssh as an argument, not into a URI.
+        _p = _host_problem(host, allow_bare_ipv6=True)
+        if _p:
+            raise HTTPException(status_code=400, detail=_p)
     ssh_user = infra._one_line(str(body.get("user") or "root")).strip() or "root"
     if not re.fullmatch(r"[A-Za-z0-9._\-]+", ssh_user):
         raise HTTPException(status_code=400, detail="That SSH user looks invalid.")
