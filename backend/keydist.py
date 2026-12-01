@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import threading
+import urllib.parse
 import time
 from pathlib import Path
 
@@ -209,6 +210,79 @@ def managed_key_path() -> str:
     'Distribute SSH key' set up with this key)."""
     priv = _key_paths()[0]
     return str(priv) if priv.exists() else ""
+
+
+# Transports whose connection is made over SSH. Local qemu:///system and the
+# +tls/+tcp/+unix transports never spawn ssh, so they are left alone.
+_SSH_TRANSPORTS = {"qemu+ssh", "qemu+libssh", "qemu+libssh2"}
+
+
+def libvirt_uri(uri: str) -> str:
+    """`uri` with SLEP's managed key attached, and no password prompting.
+
+    VIRSH AND THE TERRAFORM PROVIDER SPAWN THEIR OWN SSH. It never sees the
+    `-i <managed key>` and `BatchMode=yes` that every ssh call this backend makes
+    itself passes. Quoting libvirt's own uri.html for the `ssh` transport:
+
+      keyfile -- "The name of the private key file to use to authentication to the
+                 remote machine. If this option is not used the default keys are used."
+      no_tty  -- "If set to a non-zero value, this stops ssh from asking for a
+                 password if it cannot log in to the remote machine automatically
+                 (eg. using ssh-agent etc.). Use this when you don't have access to
+                 a terminal - for example in graphical programs which use libvirt."
+
+    Without `keyfile=` libvirt offers only the default ~/.ssh identities, and SLEP's
+    managed key is not one of them -- it lives on the data volume so it survives
+    image rebuilds. So the hypervisor connection failed EVEN WITH the key correctly
+    installed on the host, which is what "I stopped fail2ban and got an ssh password
+    prompt but slep still isn't working" was: stopping fail2ban cleared the ban and
+    changed nothing, because the key was never being offered in the first place.
+
+    Without `no_tty=1` ssh then fell back to asking for a password, three times per
+    probe (the stock NumberOfPasswordPrompts), and /infra/hypervisor-networks makes
+    two probes per "Refresh from the host" -- six failed logins against the
+    hypervisor's own fail2ban at maxretry=5. That is what banned the SLEP host from
+    the machine it manages, twice, and what "is something spamming the server?" was.
+    It was us.
+
+    `sshauth` is deliberately NOT set: libvirt lists it for the libssh/libssh2
+    transports only, not for `ssh`. `no_tty` is the reverse -- listed for `ssh`
+    only -- so it is applied only there.
+    """
+    u = str(uri or "").strip()
+    if "://" not in u:
+        return u
+    scheme = u.split("://", 1)[0].lower()
+    if scheme not in _SSH_TRANSPORTS:
+        return u
+    try:
+        parts = urllib.parse.urlsplit(u)
+        q = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:                       # malformed IPv6/port: not ours to fix
+        return u
+    have = {k.lower() for k, _ in q}
+    if "keyfile" not in have:
+        kf = managed_key_path()
+        if not kf:
+            # The key can be absent from disk while still EXISTING in its DB-backed
+            # credential -- a non-persistent data/ssh/ is the case this module was
+            # written for. ensure_key() restores that same key (and mints one only on
+            # a first-ever run), so the connection uses SLEP's key instead of quietly
+            # falling back to the default identities, which is the whole bug.
+            try:
+                ensure_key()
+            except Exception:  # noqa: BLE001 - no ssh-keygen: there is nothing to offer
+                pass
+            kf = managed_key_path()
+        if kf:
+            q.append(("keyfile", kf))
+    if scheme == "qemu+ssh" and "no_tty" not in have:
+        q.append(("no_tty", "1"))
+    # libvirt: "parameter values must be URI-escaped" -- urlencode does that. "/" is
+    # left as-is: it is legal unescaped in a query (RFC 3986) and keeps the key path
+    # readable in an error message, instead of %2Fvar%2Flib%2F...
+    return urllib.parse.urlunsplit(
+        parts._replace(query=urllib.parse.urlencode(q, safe="/")))
 
 
 def _log_path(key) -> Path:

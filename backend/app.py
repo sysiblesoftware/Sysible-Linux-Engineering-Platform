@@ -1812,7 +1812,7 @@ def _hypervisor_arch(uri: str) -> str:
     if not uri or not shutil.which("virsh"):
         return ""
     try:
-        p = subprocess.run(["virsh", "-c", uri, "--readonly", "nodeinfo"],
+        p = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", "nodeinfo"],
                            capture_output=True, text=True, timeout=20)
     except Exception:  # noqa: BLE001 — unreachable/timed out is "unknown", not an error
         return ""
@@ -3978,13 +3978,14 @@ def infra_test_hypervisor(body: dict = Body(...), user: str = Depends(current_us
         return {"ok": False, "output":
                 "`virsh` (libvirt-clients) isn't installed on the SLEP host, so the connection can't be "
                 "probed here — Terraform apply will still use the URI. Install libvirt-clients to enable this test."}
+    # qemu+ssh:// must not wedge waiting for input. That is keydist.libvirt_uri()'s
+    # no_tty=1 on the URI below -- NOT anything in this environment. There was a
+    # GIT_SSH_COMMAND line here claiming to do it; GIT_SSH_COMMAND is read by git,
+    # never by virsh, so nothing set BatchMode and ssh prompted for a password.
     env = dict(os.environ)
-    # For qemu+ssh:// don't wedge on an unknown host key or a passphrase prompt;
-    # BatchMode makes ssh fail fast instead of hanging for input.
-    env["GIT_SSH_COMMAND"] = env.get("GIT_SSH_COMMAND", "")  # no-op guard
     try:
         p = subprocess.run(
-            ["virsh", "-c", uri, "--readonly", "version"],
+            ["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", "version"],
             capture_output=True, text=True, timeout=25, env=env,
         )
         ok = p.returncode == 0
@@ -4001,7 +4002,7 @@ def infra_test_hypervisor(body: dict = Body(...), user: str = Depends(current_us
 
         def avail_names(listsub):
             try:
-                r = subprocess.run(["virsh", "-c", uri, "--readonly", listsub, "--all", "--name"],
+                r = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", listsub, "--all", "--name"],
                                    capture_output=True, text=True, timeout=20, env=env)
                 return [x.strip() for x in r.stdout.split("\n") if x.strip()]
             except Exception:  # noqa: BLE001
@@ -4020,7 +4021,7 @@ def infra_test_hypervisor(body: dict = Body(...), user: str = Depends(current_us
             if not name:
                 continue
             try:
-                c2 = subprocess.run(["virsh", "-c", uri, "--readonly", sub, name],
+                c2 = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", sub, name],
                                     capture_output=True, text=True, timeout=20, env=env)
             except subprocess.TimeoutExpired:
                 out += f"\n• {label} '{name}': check timed out"
@@ -4076,7 +4077,7 @@ def infra_hypervisor_volumes(body: dict = Body(...), user: str = Depends(current
         # NOTE: no `--name` — older virsh builds reject it on vol-list ("doesn't support
         # option --name"). Parse the default two-column (Name / Path) table instead,
         # which works on every version; the volume name is the first column.
-        p = subprocess.run(["virsh", "-c", uri, "--readonly", "vol-list", pool],
+        p = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", "vol-list", pool],
                            capture_output=True, text=True, timeout=25, env=dict(os.environ))
     except subprocess.TimeoutExpired:
         return {"ok": False, "volumes": [], "output": "timed out talking to the hypervisor."}
@@ -4096,6 +4097,24 @@ def infra_hypervisor_volumes(body: dict = Body(...), user: str = Depends(current
     return {"ok": True, "volumes": sorted(vols), "output": f"{len(vols)} image(s) in pool '{pool}'."}
 
 
+def _looks_like_auth_failure(msg: str) -> bool:
+    """Did this virsh failure come from authentication rather than from the host?
+
+    One "Refresh from the host" asks for networks AND pools. With the URI now
+    carrying no_tty=1 (keydist.libvirt_uri) neither call can try a password, but a
+    host that has not been given SLEP's key still records one refused publickey per
+    call -- and the second call cannot possibly succeed when the first was refused
+    for credentials. So stop after the first: half the entries in the hypervisor's
+    auth log, and the operator reads the real reason instead of two copies of it.
+
+    Only this case is worth short-circuiting on; an unreachable or merely slow host
+    may well answer the second call. Shared with the UI's own classifier, which
+    decides whether to offer the key install.
+    """
+    return bool(re.search(r"permission denied|publickey|authentication fail",
+                          str(msg or ""), re.I))
+
+
 @app.post("/infra/hypervisor-networks")
 def infra_hypervisor_networks(body: dict = Body(...), user: str = Depends(current_user)):
     """List the virtual networks and storage pools on a libvirt hypervisor (virsh
@@ -4112,7 +4131,7 @@ def infra_hypervisor_networks(body: dict = Body(...), user: str = Depends(curren
 
     def _list(kind):
         try:
-            p = subprocess.run(["virsh", "-c", uri, "--readonly", kind, "--all"],
+            p = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", kind, "--all"],
                                capture_output=True, text=True, timeout=25, env=dict(os.environ))
         except Exception as e:  # noqa: BLE001
             return None, str(e)
@@ -4129,7 +4148,16 @@ def infra_hypervisor_networks(body: dict = Body(...), user: str = Depends(curren
             out.append({"name": parts[0], "active": parts[1].lower() == "active"})
         return out, None
 
+    # ONE FAILURE IS ENOUGH. Each virsh call spawns its own ssh, and a host that
+    # refuses our credentials refuses them three times (ssh's default
+    # NumberOfPasswordPrompts) -- so running pool-list after net-list has already
+    # been refused costs SIX failed logins for one click. Sysible Server ships
+    # fail2ban with maxretry=5, so a single "Refresh from the host" banned the
+    # SLEP host from the hypervisor it manages for an hour. Reported as "I'm
+    # banned again" and "is something spamming the server?". It was us.
     nets, nerr = _list("net-list")
+    if nets is None and _looks_like_auth_failure(nerr):
+        return {"ok": False, "networks": [], "pools": [], "output": nerr}
     pools, perr = _list("pool-list")
     if nets is None and pools is None:
         return {"ok": False, "networks": [], "pools": [], "output": nerr or perr or "couldn't reach the hypervisor."}
@@ -4154,9 +4182,9 @@ def _virsh_activate(uri: str, kind: str, name: str):
         return {"ok": False, "output": f"`virsh` isn't installed on the SLEP host — run "
                                        f"`virsh {kind}-start {name}` on the hypervisor."}
     try:
-        p = subprocess.run(["virsh", "-c", uri, f"{kind}-start", name],
+        p = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), f"{kind}-start", name],
                            capture_output=True, text=True, timeout=25, env=dict(os.environ))
-        subprocess.run(["virsh", "-c", uri, f"{kind}-autostart", name],
+        subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), f"{kind}-autostart", name],
                        capture_output=True, text=True, timeout=15, env=dict(os.environ))
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "output": str(e)}
@@ -4196,7 +4224,7 @@ def _virsh_list_domains(uri: str):
     if not shutil.which("virsh"):
         return None, "`virsh` (libvirt-clients) isn't installed on the SLEP host."
     try:
-        p = subprocess.run(["virsh", "-c", uri, "--readonly", "list", "--all"],
+        p = subprocess.run(["virsh", "-c", keydist.libvirt_uri(uri), "--readonly", "list", "--all"],
                            capture_output=True, text=True, timeout=25, env=dict(os.environ))
     except subprocess.TimeoutExpired:
         return None, "timed out after 25s — the hypervisor didn't respond (check it's up and SSH-reachable)."
@@ -4404,8 +4432,8 @@ def infra_install_hypervisor_key(request: Request, body: dict = Body(...), user:
                 else " ⚠ The account is NOT in a libvirt group yet — qemu+ssh can log in but may not "
                      "manage VMs. Add it on the host: sudo usermod -aG libvirt " + ssh_user + " (then re-login).")
         return {"ok": True, "public_key": pub, "keyfile": keyfile,
-                "output": f"✓ SLEP's key is installed on {ssh_user}@{host} and the connection URI now points "
-                          f"at it." + note + " Test the connection."}
+                "output": f"✓ SLEP's key is installed on {ssh_user}@{host}, and connections to it now "
+                          f"authenticate with that key." + note + " Test the connection."}
     err = (p.stderr or p.stdout or "").strip()
     # Scrub any echo of the password from the returned error, just in case.
     if pw:
