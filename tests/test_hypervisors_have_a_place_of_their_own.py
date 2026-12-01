@@ -134,8 +134,16 @@ def test_the_form_refuses_to_assemble_a_uri_with_no_host(view):
     and the operator gets "connect to host localhost port 22: Connection refused",
     which names neither the real problem nor the empty field."""
     assert "host.trim() ?" in view, "the URI is assembled without checking the host"
-    assert re.search(r"disabled=\{![^}]*uri\}", view), (
-        "Save is not disabled when no URI could be assembled")
+    # Matched on the CONDITION containing !uri, not on !uri being the last term.
+    # The original pattern required `...uri}` immediately before the closing
+    # brace, so adding any further guard to Save -- "and a password, if you asked
+    # to prepare the host" -- failed a test about the URI check, which was still
+    # there. The assertion is that no URI means no Save, not where in the
+    # expression that appears.
+    save = re.search(r"disabled=\{([^}]*)\}", view[view.index("className=\"primary sm\""):])
+    assert save, "Save has no disabled condition at all"
+    assert "!uri" in save.group(1), (
+        "Save is not disabled when no URI could be assembled: %r" % save.group(1))
 
 
 def test_forgetting_one_says_what_it_does_not_do(view):
@@ -184,3 +192,117 @@ def test_one_organizations_hypervisor_cannot_be_driven_by_another():
     body = body[:body.index("\ndef ")]
     assert "hypervisor_id" in body, "the shared validator does not resolve a saved hypervisor"
     assert "_guard_object_org" in body, "a saved hypervisor is used without an org check"
+
+
+# ---------------------------------------------- preparing while adding a host
+
+def test_adding_a_host_can_prepare_it(view):
+    """Reported: "the menu was supposed to also be able to 'prepare' the
+    hypervisors with all needed software and create the network/domain etc".
+
+    Everything needed already existed. /infra/hypervisor-provision installs
+    qemu-kvm, libvirt and virtinst for the host's own package family, starts the
+    daemon, adds the SSH account to the libvirt group, and defines, builds and
+    autostarts the default storage pool and network.
+
+    What did not exist was any way to reach it while ADDING a host: the button
+    lived in the Manage dialog, which only opens once the host is in the list. So
+    adding a brand-new KVM box recorded a connection to something that was not a
+    hypervisor yet and said nothing about it."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert "infra/hypervisor-provision" in form, \
+        "the Add form cannot prepare a host — preparing is still Manage-only"
+    assert "Prepare this host now" in form
+
+
+def test_the_record_survives_a_failed_prepare(view):
+    """Adding and preparing are two operations and the second is long and remote.
+    A host that was added but not prepared is a real state worth keeping, so a
+    failed prepare must not look like a failed add or discard the record."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    # Anchored on the SAVE button, not on the first wrap() in the form: the
+    # "list this host's networks & pools" button is also a wrap(async ...) and
+    # sits above it, so the looser anchor silently read the wrong handler.
+    save = form[form.index('className="primary sm"'):]
+    create = save.index("api('hypervisors'")
+    provision = save.index("infra/hypervisor-provision")
+    assert create < provision, \
+        "the host is provisioned before it is saved — a prepare failure would lose the record"
+    assert "catch" in save[create:provision + 400], \
+        "a failed prepare is not caught, so it surfaces as though the add itself failed"
+
+
+def test_the_result_of_preparing_is_shown_rather_than_dismissed(view):
+    """Which step installed what, and which one stopped, is the whole value of a
+    step-by-step provisioner. Closing the dialog on save would throw it away."""
+    assert "keepOpen" in view, \
+        "the dialog closes as soon as the record is written, so no step output is readable"
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert "prepRes" in form and "st.status === 'failed'" in form
+
+
+def test_preparing_is_only_offered_where_it_can_work(view):
+    """It runs over SSH, so it needs a remote host. Offering it for
+    qemu:///system would be a checkbox whose every outcome is an error."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert "!hv && mode === 'remote'" in form, \
+        "preparing is offered when editing, or for the local host, where it cannot run"
+
+
+def test_a_viewer_is_told_why_there_is_no_add_button(view):
+    """Reported as "I don't see the 'create' function for creating hypervisors".
+
+    The button is behind canWrite(); the empty state said "Add one" regardless,
+    so a read-only session was instructed to use a control that was not on the
+    page and nothing said why. A role check that fails quietly reads as a missing
+    feature."""
+    empty = view[view.index("rows.length === 0"):view.index("<table>")]
+    assert "cannot add one" in empty, \
+        "the empty state still tells every reader to add one, button or not"
+    assert "getRole()" in empty, \
+        "it does not say which role the session actually has, so there is nothing to act on"
+
+
+# --------------------------------------- choosing what the host actually has
+
+def test_the_network_and_pool_can_be_chosen_not_just_typed(view):
+    """Reported, with a screenshot of the Add dialog: "I can't select network or
+    storage without the creation function".
+
+    /infra/hypervisor-networks already returned {networks, pools}, each entry
+    {name, active}, and its own docstring says it exists "so the wizard can offer
+    what ACTUALLY exists as dropdowns". Only the project wizard ever called it.
+    This form asked for free text, so the two commonest apply blockers -- naming a
+    network the host calls something else, and naming one that is defined but
+    inactive -- were as easy to create here as they ever were."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert "infra/hypervisor-networks" in form, \
+        "the Add form still never asks the host what it has"
+    assert "<select value={network}" in form and "<select value={pool}" in form, \
+        "the answers are fetched but never offered as a choice"
+
+
+def test_an_inactive_network_is_labelled_rather_than_silently_offered(view):
+    """A defined-but-inactive network is the failure that looks like a typo: the
+    name is right and the apply still fails."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert "(inactive)" in form, "an inactive network is offered as though it were usable"
+
+
+def test_typing_the_name_still_works_when_the_host_cannot_be_asked(view):
+    """virsh may not be installed on the SLEP host, and a host that has not been
+    prepared yet has nothing to list. Replacing the field with an empty dropdown
+    would make this form unusable in exactly the case it is most needed."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert "nets.length ?" in form and "pools.length ?" in form, \
+        "the text inputs were replaced outright rather than kept as the fallback"
+
+
+def test_the_port_cannot_be_a_word(view):
+    """Seen in a real Add dialog: "sysible" in Port, assembling
+    qemu+ssh://sysible@sysibleserver:sysible/system -- which libvirt cannot parse.
+    Worse, the SAVED record took Number(port) || 22, so the stored port and the
+    stored URI disagreed about the same host."""
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    assert re.search(r"setPort\(e\.target\.value\.replace\(/\[\^0-9\]/g", form), \
+        "the Port field still accepts anything that can be typed"

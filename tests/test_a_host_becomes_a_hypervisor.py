@@ -219,10 +219,25 @@ def pool(tmp_path):
     (d / "arch-base.qcow2").write_bytes(b"qcow2")
     (d / "arch-base.qcow2").chmod(0o600)
     d.chmod(0o700)
-    # every ancestor must be traversable or the probe reports the ancestors, not us
-    p = tmp_path
+    # Every ancestor must be traversable, or the probe reports the ancestors
+    # rather than the pool -- pytest makes /tmp/pytest-of-<user> mode 0700, so
+    # without this the qemu user cannot reach the pool at all and the repair looks
+    # broken when it is not.
+    #
+    # STOP AT THE FIRST ANCESTOR THAT IS NOT OURS TO CHANGE. This walked all the
+    # way to "/", which means it chmod'ed /tmp itself. Running as root that
+    # silently succeeds, which is why it passed locally every time; as the
+    # unprivileged user GitHub's runners use it raises
+    # PermissionError: Operation not permitted: '/tmp' and took four tests down
+    # with it on every push for a day. Stopping is correct rather than merely
+    # quiet: /tmp is already 1777, so the traversal the probe needs is there, and
+    # anything above it is standard.
+    p = tmp_path.resolve()
     while str(p) != "/":
-        p.chmod(p.stat().st_mode | 0o111)
+        try:
+            p.chmod(p.stat().st_mode | 0o111)
+        except PermissionError:
+            break
         p = p.parent
     return d
 

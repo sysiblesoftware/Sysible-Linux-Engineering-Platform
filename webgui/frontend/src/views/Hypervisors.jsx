@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api, canWrite } from '../api.js'
+import { api, canWrite, getRole } from '../api.js'
 import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
 
 // A hypervisor is a HOST, not a property of one project.
@@ -42,11 +42,28 @@ export default function Hypervisors() {
         </div>
       )}
       {rows.length === 0 ? (
-        <div className="muted">
-          No hypervisors yet. Add one — for the SLEP host itself use
-          <span className="mono"> qemu:///system</span>, or
-          <span className="mono"> qemu+ssh://user@host/system</span> for a remote KVM box.
-        </div>
+        /* TELL A READ-ONLY OPERATOR THAT, rather than instructing them to use a
+           button that is not on their screen. Reported as "I don't see the
+           'create' function for creating hypervisors": the + Add hypervisor
+           button is behind canWrite(), and this text went on saying "Add one"
+           regardless -- so a viewer was told to do something with no control to
+           do it with, and nothing anywhere said why. Same shape as the fault the
+           IdP's own comment warns about: a role check that fails quietly reads as
+           a missing feature. */
+        writable ? (
+          <div className="muted">
+            No hypervisors yet. Add one — for the SLEP host itself use
+            <span className="mono"> qemu:///system</span>, or
+            <span className="mono"> qemu+ssh://user@host/system</span> for a remote KVM box.
+          </div>
+        ) : (
+          <div className="muted">
+            No hypervisors yet, and this account cannot add one: adding a hypervisor needs
+            the <b>operator</b> or <b>superuser</b> role and this session is
+            <b> {getRole() || 'not carrying a role'}</b>. An administrator can change it in
+            SLOP under <b>Administration → Accounts</b>.
+          </div>
+        )
       ) : (
         <table>
           <thead>
@@ -75,7 +92,12 @@ export default function Hypervisors() {
           </tbody>
         </table>
       )}
-      {add && <HypervisorForm onClose={() => setAdd(false)} onDone={() => { setAdd(false); load() }} />}
+      {add && <HypervisorForm onClose={() => setAdd(false)}
+        /* keepOpen: a save that goes on to PREPARE the host has a result worth
+           reading -- which step installed what, and which one stopped. Closing
+           the dialog the moment the record is written would throw that away and
+           leave "did it work?" answerable only by opening Manage again. */
+        onDone={(o) => { if (!(o && o.keepOpen)) setAdd(false); load() }} />}
       {edit && <HypervisorForm hv={edit} onClose={() => setEdit(null)} onDone={() => { setEdit(null); load() }} />}
       {manage && <ManageHypervisor hv={manage} onClose={() => setManage(null)} />}
     </>
@@ -98,6 +120,15 @@ function HypervisorForm({ hv, onClose, onDone }) {
   // produces a URI libvirt cannot parse; it falls back to its default and the
   // operator gets "connect to host localhost port 22: Connection refused", which
   // names neither the real problem nor this field.
+  const [nets, setNets] = useState([])
+  const [pools, setPools] = useState([])
+  const [disc, setDisc] = useState('')
+  const [discNote, setDiscNote] = useState('')
+  const [prep, setPrep] = useState(false)
+  const [prepPw, setPrepPw] = useState('')
+  const [prepRes, setPrepRes] = useState(null)
+  const [saving, setSaving] = useState('')
+
   const uri = mode === 'local'
     ? 'qemu:///system'
     : (host.trim() ? `qemu+ssh://${username.trim() || 'root'}@${host.trim()}${port && port !== '22' ? ':' + port : ''}/system?no_verify=1` : '')
@@ -116,14 +147,70 @@ function HypervisorForm({ hv, onClose, onDone }) {
           <Field label="Host (address)"><input value={host} onChange={(e) => setHost(e.target.value)} placeholder="kvm-1.lan" /></Field>
           <div className="row" style={{ gap: 10 }}>
             <Field label="SSH username"><input value={username} onChange={(e) => setUsername(e.target.value)} placeholder="root" /></Field>
-            <Field label="Port"><input value={port} onChange={(e) => setPort(e.target.value)} placeholder="22" /></Field>
+            {/* DIGITS ONLY. Typing a word here assembled
+                qemu+ssh://user@host:sysible/system -- a URI libvirt cannot parse --
+                while the SAVED record got Number(port) || 22, so the stored port and
+                the stored URI disagreed about the same host. Seen in a real Add
+                dialog with "sysible" in this field. */}
+            <Field label="Port"><input value={port} inputMode="numeric" placeholder="22"
+                   onChange={(e) => setPort(e.target.value.replace(/[^0-9]/g, ''))} /></Field>
           </div>
         </>
       )}
+      {/* OFFER WHAT IS ACTUALLY THERE, rather than asking for a name typed blind.
+          Reported as "I can't select network or storage without the creation
+          function". /infra/hypervisor-networks already returns {networks, pools}
+          with {name, active} for each, and its own docstring says it exists "so
+          the wizard can offer what ACTUALLY exists as dropdowns" -- but only the
+          project wizard ever called it. This form asked for free text, so the two
+          commonest apply blockers (naming a network the host calls something else,
+          or one that is defined but inactive) were as easy to create here as ever.
+          Free text stays as the fallback: virsh may not be installed on the SLEP
+          host, and a host that has not been prepared yet has nothing to list. */}
       <div className="row" style={{ gap: 10 }}>
-        <Field label="Network"><input value={network} onChange={(e) => setNetwork(e.target.value)} placeholder="default" /></Field>
-        <Field label="Storage pool"><input value={pool} onChange={(e) => setPool(e.target.value)} placeholder="default" /></Field>
+        <Field label="Network">
+          {nets.length ? (
+            <select value={network} onChange={(e) => setNetwork(e.target.value)}>
+              {nets.map((n) => (
+                <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
+              ))}
+            </select>
+          ) : (
+            <input value={network} onChange={(e) => setNetwork(e.target.value)} placeholder="default" />
+          )}
+        </Field>
+        <Field label="Storage pool">
+          {pools.length ? (
+            <select value={pool} onChange={(e) => setPool(e.target.value)}>
+              {pools.map((n) => (
+                <option key={n.name} value={n.name}>{n.name}{n.active ? '' : ' (inactive)'}</option>
+              ))}
+            </select>
+          ) : (
+            <input value={pool} onChange={(e) => setPool(e.target.value)} placeholder="default" />
+          )}
+        </Field>
       </div>
+      <div className="row" style={{ gap: 8, alignItems: 'center', marginTop: -2 }}>
+        <button className="ghost sm" disabled={!uri || disc === 'busy'} onClick={() => wrap(async () => {
+          setDisc('busy'); setDiscNote('')
+          try {
+            const d = await api('infra/hypervisor-networks', { method: 'POST', json: { uri } })
+            setNets(d.networks || []); setPools(d.pools || [])
+            if (!(d.networks || []).length && !(d.pools || []).length) {
+              setDiscNote(d.output || 'Nothing to list yet — prepare the host first, then try again.')
+            }
+          } catch (e) {
+            setDiscNote('Could not ask that host: ' + String(e.message || e))
+          } finally { setDisc('') }
+        })}>{disc === 'busy' ? 'Asking the host\u2026' : '\u{1F50E} List this host\u2019s networks & pools'}</button>
+        {(nets.length > 0 || pools.length > 0) && (
+          <span className="faint" style={{ fontSize: 11.5 }}>
+            {nets.length} network(s), {pools.length} pool(s) found.
+          </span>
+        )}
+      </div>
+      {discNote && <div className="faint" style={{ fontSize: 11.5, marginTop: 2 }}>{discNote}</div>}
       <Field label="Connection URI (assembled)">
         <input value={uri} readOnly style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12, opacity: 0.85 }} />
       </Field>
@@ -131,19 +218,108 @@ function HypervisorForm({ hv, onClose, onDone }) {
         No password is stored. SLEP uses its managed key; you are asked for a password only
         when one is genuinely needed, and it is used once.
       </div>
+      {/* PREPARING THE HOST BELONGS HERE, not only behind Manage.
+          Reported as "the menu was supposed to also be able to 'prepare' the
+          hypervisors with all needed software and create the network/domain etc".
+          Everything needed already existed -- /infra/hypervisor-provision installs
+          qemu-kvm, libvirt and virtinst for the host's own package family, starts
+          the daemon, adds the SSH account to the libvirt group, and defines,
+          builds and autostarts the default pool and network. What did not exist
+          was any way to reach it while ADDING a host: the button lived in the
+          Manage dialog, which only opens once the host is already in the list. So
+          adding a brand-new KVM host recorded a connection to something that was
+          not a hypervisor yet, and said nothing about it. */}
+      {!hv && mode === 'remote' && (
+        <div style={{ marginTop: 10, padding: 10, border: '1px solid var(--line)', borderRadius: 8 }}>
+          <label className="row" style={{ gap: 8, alignItems: 'flex-start', cursor: 'pointer' }}>
+            <input type="checkbox" checked={prep} style={{ flex: '0 0 auto', marginTop: 2 }}
+                   onChange={(e) => setPrep(e.target.checked)} />
+            <span style={{ fontSize: 13 }}>
+              <b>Prepare this host now</b>
+              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                Install qemu-kvm, libvirt and virtinst for its distribution, start the daemon,
+                and define the default pool and network. Safe to re-run, and it refuses outright
+                on a CPU with no hardware virtualisation rather than building something too slow
+                to use.
+              </div>
+            </span>
+          </label>
+          {prep && (
+            <div style={{ marginTop: 8 }}>
+              <Field label="Host password (used once — for sudo; or vault.NAME)">
+                <input type="password" value={prepPw} autoComplete="off"
+                       onChange={(e) => setPrepPw(e.target.value)} />
+              </Field>
+              <div className="faint" style={{ fontSize: 11.5, marginTop: -4 }}>
+                Installing packages needs root on that host. The password is used for this one
+                call and is never saved.
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      {!hv && mode === 'local' && (
+        <div className="faint" style={{ fontSize: 11.5, marginTop: 8 }}>
+          Preparing runs over SSH, so it is offered for a remote host. For this host, use
+          <b> Manage → Make this a hypervisor</b> after saving.
+        </div>
+      )}
+      {prepRes && (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ fontSize: 12.5, color: prepRes.ok ? 'var(--green-bright)' : 'var(--danger)' }}>
+            {prepRes.output}
+          </div>
+          {(prepRes.steps || []).map((st, i) => (
+            <div key={i} className="row" style={{ gap: 8, fontSize: 12, alignItems: 'flex-start', marginTop: 3 }}>
+              <span style={{ width: 12, flex: '0 0 auto', color: st.status === 'failed' ? 'var(--danger)' : 'var(--green-bright)' }}>
+                {st.status === 'failed' ? '\u2717' : '\u2713'}
+              </span>
+              <span style={{ width: 200, flex: '0 0 auto' }}>{st.label}</span>
+              <span className="muted" style={{ whiteSpace: 'pre-wrap', flex: 1, minWidth: 0 }}>{st.detail}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {node}
       <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
-        <button className="ghost sm" onClick={onClose}>Cancel</button>
-        <button className="primary sm" disabled={!name.trim() || !uri} onClick={() => wrap(async () => {
+        <button className="ghost sm" disabled={!!saving} onClick={onClose}>
+          {prepRes ? 'Close' : 'Cancel'}
+        </button>
+        <button className="primary sm" disabled={!!saving || !name.trim() || !uri || (prep && !prepPw.trim())}
+                onClick={() => wrap(async () => {
           const body = {
             name: name.trim(), uri, network: network.trim() || 'default', pool: pool.trim() || 'default',
             host: mode === 'remote' ? host.trim() : '',
             username: username.trim() || 'root', port: Number(port) || 22,
           }
-          if (hv) await api('hypervisors/' + hv.id, { method: 'PATCH', json: body })
-          else await api('hypervisors', { method: 'POST', json: body })
+          setPrepRes(null)
+          setSaving('saving')
+          let created = null
+          try {
+            if (hv) await api('hypervisors/' + hv.id, { method: 'PATCH', json: body })
+            else created = await api('hypervisors', { method: 'POST', json: body })
+          } finally { setSaving('') }
+          // THE HOST IS SAVED EITHER WAY. Preparing is a second, long call over
+          // SSH, and a host that was added but not prepared is a real state worth
+          // keeping -- so a failure here must not throw the record away or look
+          // like the add failed. The list is refreshed first, then the result of
+          // the prepare is shown in place.
+          if (!hv && prep && created && created.id) {
+            onDone({ keepOpen: true })
+            setSaving('preparing')
+            try {
+              setPrepRes(await api('infra/hypervisor-provision', {
+                method: 'POST',
+                json: { hypervisor_id: created.id, password: prepPw.trim() },
+              }))
+            } catch (e) {
+              setPrepRes({ ok: false, steps: [],
+                           output: 'Added, but preparing it failed: ' + String(e.message || e) })
+            } finally { setSaving('') }
+            return
+          }
           onDone()
-        })}>Save</button>
+        })}>{saving === 'preparing' ? 'Preparing\u2026' : saving ? 'Saving\u2026' : (prep ? 'Save + prepare' : 'Save')}</button>
       </div>
     </Modal>
   )
