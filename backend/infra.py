@@ -413,8 +413,11 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         f"chmod 700 /home/{ssh_user}/.ssh; chmod 600 /home/{ssh_user}/.ssh/authorized_keys",
         f"printf '%s\\n' '{ssh_user} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-slep-{ssh_user}",
         f"chmod 440 /etc/sudoers.d/90-slep-{ssh_user}",
-        # install + start an SSH server (apt → dnf → yum), cross-distro, best-effort
-        "command -v sshd >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server; } || { command -v dnf >/dev/null 2>&1 && dnf install -y openssh-server; } || { command -v yum >/dev/null 2>&1 && yum install -y openssh-server; } || true",
+        # install + start an SSH server (apt → dnf → zypper → yum), cross-distro,
+        # best-effort. zypper was missing, so on an openSUSE image every install
+        # below silently did nothing -- and openSUSE Leap is in SLEP's own catalog.
+        # SUSE splits the package: openssh-server on Leap 15.4+, openssh before it.
+        "command -v sshd >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server; } || { command -v dnf >/dev/null 2>&1 && dnf install -y openssh-server; } || { command -v zypper >/dev/null 2>&1 && { zypper --non-interactive install -y openssh-server || zypper --non-interactive install -y openssh; }; } || { command -v yum >/dev/null 2>&1 && yum install -y openssh-server; } || true",
         "systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true",
         # Install qemu-guest-agent too (best-effort, cross-distro) — it's useful for
         # host<->guest integration and lets `virsh domifaddr --source agent` report the
@@ -422,8 +425,29 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         # flag the libvirt provider reads the address ONLY from the agent (not the DHCP
         # lease), which fails at first boot before the agent is up. The agent is a
         # convenience here, not the address source.
-        "command -v qemu-ga >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y qemu-guest-agent; } || { command -v dnf >/dev/null 2>&1 && dnf install -y qemu-guest-agent; } || { command -v yum >/dev/null 2>&1 && yum install -y qemu-guest-agent; } || true",
+        "command -v qemu-ga >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y qemu-guest-agent; } || { command -v dnf >/dev/null 2>&1 && dnf install -y qemu-guest-agent; } || { command -v zypper >/dev/null 2>&1 && zypper --non-interactive install -y qemu-guest-agent; } || { command -v yum >/dev/null 2>&1 && yum install -y qemu-guest-agent; } || true",
         "systemctl enable --now qemu-guest-agent 2>/dev/null || systemctl enable --now qemu-ga 2>/dev/null || true",
+        # A Python new enough for Ansible's own modules. openSUSE Leap ships
+        # /usr/bin/python3 = 3.6, and every module dies on it at
+        #   SyntaxError: future feature annotations is not defined
+        # because ansible-core's module preamble is `from __future__ import
+        # annotations`, which needs 3.7+. The result is a VM that SLEP builds,
+        # reaches over SSH and then cannot configure at all -- a host that is
+        # "ok=0 failed=1" before a single task of the operator's play has run.
+        #
+        # Installed ALONGSIDE, never over the top: /usr/bin/python3 is not
+        # repointed, because cloud-init is itself executing on it right now and
+        # Leap's system tooling expects it. Ansible's interpreter discovery
+        # prefers a specific version when one is present -- on the run that
+        # exposed this it found python3.14 on Arch, 3.12 on Ubuntu and 3.9 on
+        # Rocky, and fell back to bare python3 only on SUSE, where no versioned
+        # interpreter existed to find.
+        #
+        # Newest first, stopping at the first that installs, so this keeps
+        # working across Leap releases as the package name moves on. zypper-only:
+        # these names do not exist elsewhere, and the other images already ship a
+        # modern interpreter.
+        "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then for _p in python313 python312 python311; do zypper --non-interactive install -y \"$_p\" >/dev/null 2>&1 && break; done; fi || true",
         # Map 127.0.1.1 to whatever hostname the VM actually booted with (set per-VM
         # via the cloud-init meta-data local-hostname, e.g. 'sysible') so sudo and
         # name resolution don't warn about an unresolvable host. Uses the runtime
