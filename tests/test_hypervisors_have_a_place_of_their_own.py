@@ -108,24 +108,42 @@ def test_changing_a_host_needs_more_than_reading_it(view):
 
 
 def test_the_destructive_action_is_marked_as_such(view):
-    """Three of the four change nothing. Exactly one does, and it is the one
-    gated on write access."""
-    rows = re.findall(r"\['infra/hypervisor-[\w-]+', '[^']*', (true|false),", view)
-    assert rows.count("true") == 1, rows
-    assert rows.count("false") == 3, rows
+    """The read-only checks and the ones that change the host must not look alike.
+
+    The list grew a Test action and preparing moved into it, so it is now two that
+    write and four that do not; the entries became objects when each gained its
+    own description, so this reads `writes:` rather than a tuple position."""
+    writes = re.findall(r"writes: (true|false)", view)
+    assert writes.count("true") == 2, writes
+    assert writes.count("false") == 4, writes
+    assert "ACTIONS.filter((a) => writable || !a.writes)" in view, (
+        "the destructive actions are no longer gated on write access")
+    assert view.count("CHANGES THIS HOST") == writes.count("true"), (
+        "an action that changes the host does not say so in its own description")
 
 
-# ----------------------------------------------------------- the safety rules
+def _button(form, label):
+    """The whole <button ...> element whose text is `label`.
+
+    Found by locating the label and scanning BACK to the nearest "<button" --
+    not by taking N characters before it. A fixed window has broken these tests
+    twice already: once at +400 chars when two lines were added, and once at
+    -2600 when the handler grew."""
+    i = form.index(label)
+    start = form.rindex("<button", 0, i)
+    return form[start:i + len(label)]
+
 
 def test_no_password_is_ever_saved(view):
     """A saved hypervisor must not become a store of SSH passwords to hosts an
-    operator chose. The password field exists only in the Manage dialog, where it
-    is used for one call."""
+    operator chose. The password is used for one call and never persisted."""
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
     assert "password" not in form.lower() or "No password is stored" in form, form[:400]
-    body = re.search(r"if \(hv\) await api\('hypervisors/' \+ hv\.id.*?\n", view, re.S)
-    assert body, "cannot find the save call"
-    saved = view[view.index("const body = {"):view.index("if (hv) await api")]
+    # The save payload, wherever the save lives. Anchored on the payload itself
+    # rather than on the shape of the call after it: the POST/PATCH decision moved
+    # from `hv` to `savedId` when a second click stopped re-adding the host.
+    saved = form[form.index("const body = {"):]
+    saved = saved[:saved.index("setSaving('saving')")]
     assert "password" not in saved, "the save payload carries a password: " + saved
 
 
@@ -134,16 +152,16 @@ def test_the_form_refuses_to_assemble_a_uri_with_no_host(view):
     and the operator gets "connect to host localhost port 22: Connection refused",
     which names neither the real problem nor the empty field."""
     assert "host.trim() ?" in view, "the URI is assembled without checking the host"
-    # Matched on the CONDITION containing !uri, not on !uri being the last term.
-    # The original pattern required `...uri}` immediately before the closing
-    # brace, so adding any further guard to Save -- "and a password, if you asked
-    # to prepare the host" -- failed a test about the URI check, which was still
-    # there. The assertion is that no URI means no Save, not where in the
-    # expression that appears.
-    save = re.search(r"disabled=\{([^}]*)\}", view[view.index("className=\"primary sm\""):])
-    assert save, "Save has no disabled condition at all"
-    assert "!uri" in save.group(1), (
-        "Save is not disabled when no URI could be assembled: %r" % save.group(1))
+    # Anchored on the SAVE button by its label. Its className is conditional now
+    # (ghost once the host is saved), so matching className="primary sm" finds
+    # Prepare instead -- which legitimately has no URI guard, because it cannot be
+    # reached until a save has already happened.
+    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
+    save = _button(form, "'Save changes'")
+    cond = re.findall(r"disabled=\{([^}]*)\}", save)
+    assert cond, "Save has no disabled condition at all"
+    assert "!uri" in cond[-1], (
+        "Save is not disabled when no URI could be assembled: %r" % cond[-1])
 
 
 def test_forgetting_one_says_what_it_does_not_do(view):
@@ -196,62 +214,89 @@ def test_one_organizations_hypervisor_cannot_be_driven_by_another():
 
 # ---------------------------------------------- preparing while adding a host
 
-def test_adding_a_host_can_prepare_it(view):
-    """Reported: "the menu was supposed to also be able to 'prepare' the
-    hypervisors with all needed software and create the network/domain etc".
+def test_a_new_host_is_not_left_looking_finished(view):
+    """The concern that put preparing in this dialog, kept after it left.
 
-    Everything needed already existed. /infra/hypervisor-provision installs
-    qemu-kvm, libvirt and virtinst for the host's own package family, starts the
-    daemon, adds the SSH account to the libvirt group, and defines, builds and
-    autostarts the default storage pool and network.
-
-    What did not exist was any way to reach it while ADDING a host: the button
-    lived in the Manage dialog, which only opens once the host is in the list. So
-    adding a brand-new KVM box recorded a connection to something that was not a
-    hypervisor yet and said nothing about it."""
+    Recording a connection to something that is not a hypervisor yet, and saying
+    nothing about it, is the actual failure -- not the absence of a button. So a
+    saved new remote host now says what is still missing and where to do it."""
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "infra/hypervisor-provision" in form, \
-        "the Add form cannot prepare a host — preparing is still Manage-only"
-    assert "Prepare this host now" in form
+    assert "setSavedNote" in form, "saving says nothing at all"
+    assert "Make this a hypervisor" in form, (
+        "the note does not point at the thing that is still undone")
+    assert "infra/hypervisor-provision" not in form, (
+        "the Add dialog provisions again — preparing acts on the SAVED record, so "
+        "doing it from the form prepares an address the operator may have just "
+        "corrected")
 
 
-def test_the_record_survives_a_failed_prepare(view):
-    """Adding and preparing are two operations and the second is long and remote.
-    A host that was added but not prepared is a real state worth keeping, so a
-    failed prepare must not look like a failed add or discard the record."""
+def test_a_failed_prepare_cannot_destroy_the_record(view):
+    """A host added but not prepared is a real state worth keeping, so a failed
+    prepare must not read as a failed add or discard what was saved.
+
+    Now structural: preparing happens in Manage, which opens only on a saved host
+    and never writes a hypervisor record at all."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "api('hypervisors'" not in manage and "method: 'POST', json: body" not in manage, (
+        "Manage writes hypervisor records, so a failed action there can damage one")
+    assert "catch (e)" in manage, "a failed action is not caught"
+    assert "Preparing the host failed: " in manage, (
+        "the failure is swallowed rather than shown as a failed prepare")
+
+
+def test_a_second_save_updates_instead_of_adding_another_host(view):
+    """The dialog stays open after a prepare so the step list can be read. The
+    POST/PATCH decision used to look at `hv` alone, which is null for an Add -- so
+    every further click added another record: "it's registering the hypervisor
+    every time I click Save + prepare"."""
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    # Anchored on the SAVE button, not on the first wrap() in the form: the
-    # "list this host's networks & pools" button is also a wrap(async ...) and
-    # sits above it, so the looser anchor silently read the wrong handler.
-    save = form[form.index('className="primary sm"'):]
-    create = save.index("api('hypervisors'")
-    provision = save.index("infra/hypervisor-provision")
-    assert create < provision, \
-        "the host is provisioned before it is saved — a prepare failure would lose the record"
-    # Searched from the provision call to the end of the handler, not within a
-    # fixed number of characters of it: a +400 window broke the moment two lines
-    # were added between them, on a handler that still caught the error.
-    assert "catch" in save[provision:], \
-        "a failed prepare is not caught, so it surfaces as though the add itself failed"
-    assert "setPrepRes({ ok: false" in save[provision:], \
-        "the failure is swallowed rather than shown as a failed prepare"
+    assert "savedId" in form, "nothing remembers the record this dialog created"
+    assert "if (savedId) await api('hypervisors/' + savedId" in form, (
+        "the save still decides POST vs PATCH without consulting what it just "
+        "created, so a second click adds a duplicate host"
+    )
+    assert "setSavedId(created.id)" in form, \
+        "the id of the created host is never remembered"
+
+
+def test_preparing_needs_a_saved_host_and_a_password(view):
+    """Preparing acts on a hypervisor_id and installs packages as root.
+
+    The id half is structural now -- Manage is reachable only from a row in the
+    list -- so what is left to check is that it is not offered with no password,
+    which cannot install anything."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "hypervisor_id: hv.id" in manage, (
+        "the actions do not identify the host they act on")
+    assert "needsPw(a) && !pw.trim()" in manage, (
+        "an SSH action is offered with no password, so its only outcome is a "
+        "refusal from the host")
 
 
 def test_the_result_of_preparing_is_shown_rather_than_dismissed(view):
-    """Which step installed what, and which one stopped, is the whole value of a
-    step-by-step provisioner. Closing the dialog on save would throw it away."""
-    assert "keepOpen" in view, \
-        "the dialog closes as soon as the record is written, so no step output is readable"
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "prepRes" in form and "st.status === 'failed'" in form
+    """Which step did what, and which one stopped, is the whole value of a
+    step-by-step provisioner. It must survive the run finishing."""
+    assert "keepOpen" in view, (
+        "the Add dialog closes as soon as the record is written")
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "liveSteps" in manage and "st.status === 'failed'" in view, (
+        "the steps are not rendered")
+    assert "'Finished. '" in manage, (
+        "the pane does not survive the run, so the output vanishes with the spinner")
 
 
-def test_preparing_is_only_offered_where_it_can_work(view):
-    """It runs over SSH, so it needs a remote host. Offering it for
-    qemu:///system would be a checkbox whose every outcome is an error."""
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "!hv && mode === 'remote'" in form, \
-        "preparing is offered when editing, or for the local host, where it cannot run"
+def test_the_ssh_jobs_are_only_offered_where_they_can_work(view):
+    """They run over SSH, so a record for THIS machine (qemu:///system, no host)
+    has nothing for them to reach -- the server refuses them with "A host is
+    required" and every outcome is that error. The old dialog gated its prepare
+    on mode === 'remote'; moving the action to Manage must not drop the guard."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "const local = !hv.host" in manage, (
+        "Manage does not know whether this record is the local machine")
+    assert "(local && overSsh(a))" in manage, (
+        "the SSH jobs are offered for a local record, where they cannot run")
+    assert "do not apply to it" in manage, (
+        "nothing says why they are unavailable, so it reads as a broken dialog")
 
 
 def test_a_viewer_is_told_why_there_is_no_add_button(view):
@@ -330,10 +375,76 @@ def test_preparing_comes_before_listing(view):
         "the host can still be asked for its networks before anything has made them"
 
 
-def test_a_successful_prepare_fills_the_fields_itself(view):
+def test_a_successful_prepare_reads_back_what_it_created(view):
     """Having prepared the host, the pool and network now exist. Making the
-    operator go and press another button to discover what was just created is the
-    same question again."""
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "if (pr && pr.ok) await listNetsPools()" in form, \
-        "preparing creates the pool and network and then does not read them back"
+    operator go and press another button to discover whether they are really
+    there is the same question again -- so a successful prepare runs the
+    read-only check and reports its verdict instead of its own."""
+    manage = view[view.index("function ManageHypervisor"):]
+    assert "if (ended && ended.ok)" in manage, (
+        "a successful prepare does not read anything back")
+    assert "infra/hypervisor-check" in manage.split("if (ended && ended.ok)")[1][:900], (
+        "it reads something back, but not the check that confirms the pool and "
+        "network are actually there")
+
+
+# --- the sudo password has to reach every privileged call -------------------
+#
+# Recovered after a careless edit: a replacement that cut from one test's `def`
+# to the next swallowed this helper and the heading above it, and the three
+# tests below then failed on NameError rather than on anything about the code
+# they guard. The same slip has now happened twice in this tree, both times by
+# assuming nothing but tests lives between two tests.
+
+def _provision_sh():
+    import re as _re
+    src = open("backend/hypervisor.py", encoding="utf-8").read()
+    m = _re.search(r"PROVISION_SH = r'''(.*?)'''", src, _re.S)
+    assert m, "PROVISION_SH is not where this test expects it"
+    return m.group(1)
+
+
+def test_every_privileged_call_carries_the_password():
+    """Reported from a real prepare, and its own step list said it:
+
+        ok  Administrative access    sudo accepted
+        X   Install KVM and libvirt   sudo: a password is required
+
+    The script validated with `sudo -S -v`, wiped the password, then ran every
+    step as `sudo -n` on the cached sudo ticket. The validate proved the password
+    was right and the very next sudo refused it.
+
+    A sudo ticket in a TTY-less, non-interactive ssh session is not something to
+    build on -- its keying depends on tty_tickets, on whether a terminal exists at
+    all, and on the sudo version, none of which this can check on somebody else's
+    host. So the dependency is removed rather than diagnosed."""
+    sh = _provision_sh()
+    assert "_sudo()" in sh, "there is no helper that feeds the password to sudo"
+    assert "sudo -S -p ''" in sh, "sudo is not being given the password on stdin"
+    assert "SUDO='sudo -n'" not in sh, (
+        "privileged steps run as `sudo -n`, which needs a cached ticket that a "
+        "TTY-less ssh session may not have -- this is the reported failure"
+    )
+    assert "SUDO='_sudo'" in sh, "the privileged steps do not route through the helper"
+
+
+def test_the_password_is_not_wiped_before_the_work_that_needs_it():
+    """It used to be cleared immediately after the validate, which is exactly what
+    left the later steps with nothing to authenticate with."""
+    sh = _provision_sh()
+    first_pkg = sh.index("apt-get install")
+    wipes = [i for i, line in enumerate(sh.splitlines()) if line.strip() == "SUDOPW=''"]
+    # the declaration at the top is fine; a wipe before the install is not
+    before = sh[:first_pkg]
+    assert before.count("\nSUDOPW=''\n") <= 1, (
+        "the password is cleared before the packages are installed, so those "
+        "calls have nothing to authenticate with"
+    )
+
+
+def test_the_password_never_reaches_argv():
+    """It goes in on stdin so it is not visible in `ps` on the host."""
+    sh = _provision_sh()
+    assert '"$SUDOPW"' not in sh.replace("printf '%s\\n' \"$SUDOPW\"", ""), (
+        "the password is interpolated somewhere other than the stdin printf"
+    )

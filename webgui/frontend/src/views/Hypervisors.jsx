@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api, canWrite, getRole } from '../api.js'
+import { api, apiUrl, canWrite, getRole, getToken } from '../api.js'
 import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
 
 // A hypervisor is a HOST, not a property of one project.
@@ -124,10 +124,20 @@ function HypervisorForm({ hv, onClose, onDone }) {
   const [pools, setPools] = useState([])
   const [disc, setDisc] = useState('')
   const [discNote, setDiscNote] = useState('')
-  const [prep, setPrep] = useState(false)
-  const [prepPw, setPrepPw] = useState('')
-  const [prepRes, setPrepRes] = useState(null)
+  // What to tell the operator after a save. A brand-new remote host is recorded
+  // but is NOT a hypervisor yet, and saying nothing about that is how a
+  // connection to something that cannot run a VM ends up in the list looking
+  // finished -- which is what the old in-dialog prepare was added to avoid, and
+  // what must not come back now that it has moved to Manage.
+  const [savedNote, setSavedNote] = useState('')
   const [saving, setSaving] = useState('')
+  // THE RECORD WE JUST CREATED, so a second click does not add a second host.
+  //
+  // This dialog stays open after a prepare so its step list can be read, and the
+  // handler decided between POST and PATCH on `hv` alone -- which is null for an
+  // Add. So every further click on the button POSTed again: "it's registering the
+  // hypervisor every time I click Save + prepare". One duplicate per click.
+  const [savedId, setSavedId] = useState(hv?.id || null)
 
   // ASKING THE HOST WHAT IT HAS, in one place: the button below and the prepare
   // step both need it. Preparing is what CREATES the default network and pool, so
@@ -186,66 +196,24 @@ function HypervisorForm({ hv, onClose, onDone }) {
         No password is stored. SLEP uses its managed key; you are asked for a password only
         when one is genuinely needed, and it is used once.
       </div>
-      {/* PREPARING THE HOST BELONGS HERE, not only behind Manage.
-          Reported as "the menu was supposed to also be able to 'prepare' the
-          hypervisors with all needed software and create the network/domain etc".
-          Everything needed already existed -- /infra/hypervisor-provision installs
-          qemu-kvm, libvirt and virtinst for the host's own package family, starts
-          the daemon, adds the SSH account to the libvirt group, and defines,
-          builds and autostarts the default pool and network. What did not exist
-          was any way to reach it while ADDING a host: the button lived in the
-          Manage dialog, which only opens once the host is already in the list. So
-          adding a brand-new KVM host recorded a connection to something that was
-          not a hypervisor yet, and said nothing about it. */}
-      {!hv && mode === 'remote' && (
-        <div style={{ marginTop: 10, padding: 10, border: '1px solid var(--line)', borderRadius: 8 }}>
-          <label className="row" style={{ gap: 8, alignItems: 'flex-start', cursor: 'pointer' }}>
-            <input type="checkbox" checked={prep} style={{ flex: '0 0 auto', marginTop: 2 }}
-                   onChange={(e) => setPrep(e.target.checked)} />
-            <span style={{ fontSize: 13 }}>
-              <b>Prepare this host now</b>
-              <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                Install qemu-kvm, libvirt and virtinst for its distribution, start the daemon,
-                and define the default pool and network. Safe to re-run, and it refuses outright
-                on a CPU with no hardware virtualisation rather than building something too slow
-                to use.
-              </div>
-            </span>
-          </label>
-          {prep && (
-            <div style={{ marginTop: 8 }}>
-              <Field label="Host password (used once — for sudo; or vault.NAME)">
-                <input type="password" value={prepPw} autoComplete="off"
-                       onChange={(e) => setPrepPw(e.target.value)} />
-              </Field>
-              <div className="faint" style={{ fontSize: 11.5, marginTop: -4 }}>
-                Installing packages needs root on that host. The password is used for this one
-                call and is never saved.
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-      {!hv && mode === 'local' && (
-        <div className="faint" style={{ fontSize: 11.5, marginTop: 8 }}>
-          Preparing runs over SSH, so it is offered for a remote host. For this host, use
-          <b> Manage → Make this a hypervisor</b> after saving.
-        </div>
-      )}
-      {prepRes && (
-        <div style={{ marginTop: 10 }}>
-          <div style={{ fontSize: 12.5, color: prepRes.ok ? 'var(--green-bright)' : 'var(--danger)' }}>
-            {prepRes.output}
-          </div>
-          {(prepRes.steps || []).map((st, i) => (
-            <div key={i} className="row" style={{ gap: 8, fontSize: 12, alignItems: 'flex-start', marginTop: 3 }}>
-              <span style={{ width: 12, flex: '0 0 auto', color: st.status === 'failed' ? 'var(--danger)' : 'var(--green-bright)' }}>
-                {st.status === 'failed' ? '\u2717' : '\u2713'}
-              </span>
-              <span style={{ width: 200, flex: '0 0 auto' }}>{st.label}</span>
-              <span className="muted" style={{ whiteSpace: 'pre-wrap', flex: 1, minWidth: 0 }}>{st.detail}</span>
-            </div>
-          ))}
+      {/* PREPARING AND TESTING ARE NOT PART OF SAVING A RECORD.
+          This dialog had a "Prepare this host now" CHECKBOX and the action row had
+          a "Prepare host" BUTTON -- two affordances for one job, and the checkbox
+          only rendered while ADDING, so on an edit the button was visible and
+          permanently disabled with no password field to enable it. Reported as
+          "the Prepare host and save changes UI doesn't really make sense and it's
+          clunky".
+          It was also wrong in a way that cost real time: preparing sent only the
+          hypervisor id, so the server read the address off the SAVED record.
+          Correcting a mistyped address in this form and clicking Prepare prepared
+          the OLD address and reported the same failure again -- "This error isn't
+          resolving when I correct the IP".
+          So this dialog now does one thing: describe a host and save it. Preparing
+          and testing live in Manage, which is where every other host-level job
+          already is, and which always acts on the record as saved. */}
+      {savedNote && (
+        <div style={{ fontSize: 11.5, marginTop: 8, color: 'var(--green-bright)' }}>
+          {savedNote}
         </div>
       )}
       {/* OFFER WHAT IS ACTUALLY THERE, rather than asking for a name typed blind.
@@ -259,8 +227,9 @@ function HypervisorForm({ hv, onClose, onDone }) {
           Free text stays as the fallback: virsh may not be installed on the SLEP
           host, and a host that has not been prepared yet has nothing to list. */}
       <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
-        Preparing the host creates these, so they are filled in once it succeeds. For a host
-        that is already a hypervisor, refresh to list what it has.
+        A host that is not a hypervisor yet has no network or pool to list — preparing it
+        from <b>Manage</b> creates them. For one that is already a hypervisor, refresh to
+        list what it has.
       </div>
       <div className="row" style={{ gap: 10 }}>
         <Field label="Network">
@@ -301,83 +270,117 @@ function HypervisorForm({ hv, onClose, onDone }) {
       {node}
       <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
         <button className="ghost sm" disabled={!!saving} onClick={onClose}>
-          {prepRes ? 'Close' : 'Cancel'}
+          {savedNote ? 'Close' : 'Cancel'}
         </button>
-        <button className="primary sm" disabled={!!saving || !name.trim() || !uri || (prep && !prepPw.trim())}
+        {/* ONE JOB, ONE BUTTON. See the note above: this dialog describes a host
+            and saves it. Testing it and preparing it are host-level jobs and they
+            live in Manage, next to the other four, so there is one place per job
+            instead of two places that disagree about which address they act on. */}
+        <button className="primary sm"
+                disabled={!!saving || !name.trim() || !uri}
+                title={!name.trim() ? 'A name is required'
+                                    : (!uri ? 'Set a host, or choose this machine' : '')}
                 onClick={() => wrap(async () => {
           const body = {
             name: name.trim(), uri, network: network.trim() || 'default', pool: pool.trim() || 'default',
             host: mode === 'remote' ? host.trim() : '',
             username: username.trim() || 'root', port: Number(port) || 22,
           }
-          setPrepRes(null)
+          const isNew = !savedId
+          setSavedNote('')
           setSaving('saving')
-          let created = null
           try {
-            if (hv) await api('hypervisors/' + hv.id, { method: 'PATCH', json: body })
-            else created = await api('hypervisors', { method: 'POST', json: body })
+            // PATCH once anything exists -- the record this dialog created counts,
+            // not just one it was opened on. Without this every further click on
+            // the button POSTed again: "it's registering the hypervisor every time
+            // I click Save + prepare", one duplicate per click.
+            if (savedId) await api('hypervisors/' + savedId, { method: 'PATCH', json: body })
+            else {
+              const created = await api('hypervisors', { method: 'POST', json: body })
+              if (created && created.id) setSavedId(created.id)
+            }
+            // SAY WHAT IS STILL MISSING. A saved record is not a hypervisor, and a
+            // brand-new remote host almost certainly is not one yet -- the whole
+            // reason preparing was once bolted into this dialog. Moving it out must
+            // not go back to recording a connection to something that cannot run a
+            // VM and saying nothing about it.
+            setSavedNote(isNew && mode === 'remote'
+              ? 'Saved. If this host is not a hypervisor yet, open Manage → Test this host to '
+                + 'check it, then Make this a hypervisor to install libvirt.'
+              : 'Saved.')
           } finally { setSaving('') }
-          // THE HOST IS SAVED EITHER WAY. Preparing is a second, long call over
-          // SSH, and a host that was added but not prepared is a real state worth
-          // keeping -- so a failure here must not throw the record away or look
-          // like the add failed. The list is refreshed first, then the result of
-          // the prepare is shown in place.
-          if (!hv && prep && created && created.id) {
-            onDone({ keepOpen: true })
-            setSaving('preparing')
-            try {
-              const pr = await api('infra/hypervisor-provision', {
-                method: 'POST',
-                json: { hypervisor_id: created.id, password: prepPw.trim() },
-              })
-              setPrepRes(pr)
-              // The pool and network now EXIST because preparing just made them,
-              // so fill the fields instead of leaving the operator to go and ask.
-              if (pr && pr.ok) await listNetsPools()
-            } catch (e) {
-              setPrepRes({ ok: false, steps: [],
-                           output: 'Added, but preparing it failed: ' + String(e.message || e) })
-            } finally { setSaving('') }
-            return
-          }
-          onDone()
-        })}>{saving === 'preparing' ? 'Preparing\u2026' : saving ? 'Saving\u2026' : (prep ? 'Save + prepare' : 'Save')}</button>
+          onDone({ keepOpen: true })
+        })}>{saving === 'saving' ? 'Saving\u2026' : (savedId ? 'Save changes' : 'Save')}</button>
       </div>
     </Modal>
   )
 }
 
 // Everything that is done TO a host, in one place, with the host already chosen.
+// Everything that is done TO a host, in one place, with the host already chosen.
+//
+// A FLAT LIST, not a wrapped row of chips. Six buttons of different widths reflowed
+// into ragged rows with their explanations hidden in title= attributes, which is
+// unreadable and unscannable -- "this menu should be a list and not so clunky".
+// Each row now carries its own one-line description, and the ones that CHANGE the
+// host say so in that line rather than looking identical to the read-only checks.
+//
+// `kind` because the three are not the same call: 'vms' goes over the connection
+// URI with no password, 'stream' reads NDJSON back as the host works, and 'post'
+// is a single request that answers when it is done.
 const ACTIONS = [
-  ['infra/hypervisor-provision', '\u{1F6E0} Make this a hypervisor', false,
-    'Install qemu-kvm, libvirt and virtinst for this host’s distribution, start the daemon, and define the default pool and network. Safe to re-run.'],
-  ['infra/hypervisor-permissions', '\u{1F50E} Check storage permissions', false,
-    'Report why a VM cannot open its own disk — probing as the VM process is really credentialed, not as root. Changes nothing.'],
-  ['infra/hypervisor-why-no-ip', '\u{1F4A1} Why did a VM get no IP?', false,
-    'Read each VM’s state, its DHCP lease, qemu’s own log and any security denial, and say which one explains it. Changes nothing.'],
-  ['infra/hypervisor-fix-permissions', '\u{1F527} Fix permissions', true,
-    'Make the pool traversable and every volume readable by the VM process, clear the owner libvirt saved, and allow qemu to read the pool.'],
+  { path: 'infra/hypervisor-check', kind: 'post', writes: false,
+    label: '\u{1F50C} Test this host',
+    desc: 'Is it reachable, and is it a working hypervisor? Reports ssh, sudo, CPU '
+        + 'virtualisation, libvirt and the default pool and network. Changes nothing.' },
+  { path: 'infra/list-vms', kind: 'vms', writes: false,
+    label: '\u{1F5A5} VMs on this host',
+    desc: 'List the domains defined here. Needs no password — it goes over the '
+        + 'connection URI, not SSH. Changes nothing.' },
+  { path: 'infra/hypervisor-provision-stream', kind: 'stream', writes: true,
+    label: '\u{1F6E0} Make this a hypervisor',
+    desc: 'Install qemu-kvm, libvirt and virtinst for this host’s distribution, start '
+        + 'the daemon, and define the default pool and network. Safe to re-run. '
+        + 'CHANGES THIS HOST, and can take several minutes.' },
+  { path: 'infra/hypervisor-permissions', kind: 'post', writes: false,
+    label: '\u{1F50E} Check storage permissions',
+    desc: 'Report why a VM cannot open its own disk, probing as the VM process is '
+        + 'really credentialed rather than as root. Changes nothing.' },
+  { path: 'infra/hypervisor-why-no-ip', kind: 'post', writes: false,
+    label: '\u{1F4A1} Why did a VM get no IP?',
+    desc: 'Read each VM’s state, its DHCP lease, qemu’s own log and any security '
+        + 'denial, and say which one explains it. Changes nothing.' },
+  { path: 'infra/hypervisor-fix-permissions', kind: 'post', writes: true,
+    label: '\u{1F527} Fix permissions',
+    desc: 'Make the pool traversable and every volume readable by the VM process, clear '
+        + 'the owner libvirt saved, and allow qemu to read the pool. CHANGES THIS HOST.' },
 ]
 
 function ManageHypervisor({ hv, onClose }) {
   const [pw, setPw] = useState('')
   const [busy, setBusy] = useState('')
   const [res, setRes] = useState(null)
+  // Live output, for the one action that takes minutes. Kept separate from `res`
+  // so a finished run still shows its log beside its verdict.
+  const [log, setLog] = useState('')
+  const [liveSteps, setLiveSteps] = useState([])
   const { wrap, node } = useErr()
   const writable = canWrite()
+  const logRef = React.useRef(null)
+
+  // Follow the newest line, the way a terminal does. Without this the pane fills
+  // from the top and the step being worked on is the one off the bottom edge.
+  useEffect(() => {
+    const el = logRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [log, liveSteps])
+
+  const reset = () => { setRes(null); setLog(''); setLiveSteps([]) }
 
   // Read-only, and it takes the hypervisor's URI rather than an SSH target, so
   // it does not go through run() below.
-  //
-  // /infra/list-vms existed and nothing called it. Its docstring said it was for
-  // "the Create form" and the Create form did not use it; no view, no test and no
-  // doc mentioned it anywhere in the tree. An endpoint nothing calls is not a
-  // feature, it is surface — in this case an authenticated POST that hands a URI
-  // to virsh. It was worth having, though: "what is already running on this host"
-  // is the first question anyone asks of a hypervisor, and this view is where
-  // that question is now asked. So it is wired up rather than deleted.
   const listVms = () => wrap(async () => {
-    setBusy('vms'); setRes(null)
+    setBusy('infra/list-vms'); reset()
     try {
       setRes(await api('infra/list-vms', { method: 'POST', json: { uri: hv.uri } }))
     } catch (e) {
@@ -386,7 +389,7 @@ function ManageHypervisor({ hv, onClose }) {
   })
 
   const run = (path) => wrap(async () => {
-    setBusy(path); setRes(null)
+    setBusy(path); reset()
     try {
       setRes(await api(path, {
         method: 'POST',
@@ -400,27 +403,171 @@ function ManageHypervisor({ hv, onClose }) {
     } catch (e) { setRes({ ok: false, steps: [], output: String(e.message || e) }) } finally { setBusy('') }
   })
 
+  // WATCH IT HAPPEN. Preparing a host installs packages over SSH and can run for
+  // minutes; the blocking call showed nothing at all until it finished, which is
+  // indistinguishable from a hang. Reported as "preparing the host should show
+  // some kind of progress bar, terminal or logs or something".
+  //
+  // The server streams NDJSON: one object per step as the host completes it, one
+  // per line of other output, and a final verdict. Parsed here rather than
+  // waiting for the body, which is the entire point.
+  const runStream = (path) => wrap(async () => {
+    setBusy(path); reset()
+    const steps = []
+    let acc = ''
+    let ended = null
+    try {
+      const r = await fetch(apiUrl('/api/' + path), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(getToken() ? { Authorization: 'Bearer ' + getToken() } : {}),
+        },
+        body: JSON.stringify({ hypervisor_id: hv.id, password: pw.trim() }),
+      })
+      if (!r.ok || !r.body) {
+        let detail = 'HTTP ' + r.status
+        try { detail = (await r.json()).detail || detail } catch { /* not json */ }
+        throw new Error(detail)
+      }
+      const reader = r.body.getReader()
+      const dec = new TextDecoder()
+      let buf = ''
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        let nl
+        // A chunk can split a line anywhere, so only whole lines are parsed and
+        // the remainder stays in the buffer for the next read.
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (!line) continue
+          let ev
+          try { ev = JSON.parse(line) } catch { acc += line + '\n'; setLog(acc); continue }
+          if (ev.type === 'step') {
+            steps.push(ev); setLiveSteps(steps.slice())
+            acc += (ev.status === 'failed' ? '✗ ' : '✓ ') + ev.label
+                 + (ev.detail ? ': ' + ev.detail : '') + '\n'
+            setLog(acc)
+          } else if (ev.type === 'log') {
+            acc += ev.text + '\n'; setLog(acc)
+          } else if (ev.type === 'end') {
+            setRes({ ok: ev.ok, steps, output: ev.output })
+            ended = ev
+          }
+        }
+      }
+      // AND READ BACK WHAT IT JUST MADE. Preparing defines the default pool and
+      // network, and sending the operator off to press another button to find
+      // out whether they are really there is the same question again. The check
+      // is read-only and quick, so a successful prepare confirms itself in the
+      // same pane -- and its verdict replaces the prepare's, because "every step
+      // ran" and "the host is now a working hypervisor" are not the same claim.
+      if (ended && ended.ok) {
+        acc += '\n— verifying —\n'; setLog(acc)
+        try {
+          const chk = await api('infra/hypervisor-check', {
+            method: 'POST', json: { hypervisor_id: hv.id, password: pw.trim() },
+          })
+          for (const st of (chk.steps || [])) {
+            acc += (st.status === 'failed' ? '\u2717 ' : '\u2713 ') + st.label
+                 + (st.detail ? ': ' + st.detail : '') + '\n'
+          }
+          setLog(acc)
+          setLiveSteps(chk.steps || steps)
+          setRes({ ok: chk.ok, steps: chk.steps || [], output: chk.output })
+        } catch (e) {
+          // The prepare itself still succeeded; say so rather than recolouring it.
+          acc += 'Could not verify afterwards: ' + String(e.message || e) + '\n'
+          setLog(acc)
+        }
+      }
+    } catch (e) {
+      setRes({ ok: false, steps, output: 'Preparing the host failed: ' + String(e.message || e) })
+    } finally { setBusy('') }
+  })
+
+  const fire = (a) => (a.kind === 'vms' ? listVms() : a.kind === 'stream' ? runStream(a.path) : run(a.path))
+  // Everything but the VM list goes over SSH and needs sudo there.
+  const needsPw = (a) => a.kind !== 'vms'
+  // ONLY WHERE THEY CAN WORK. These run over SSH, so a record for THIS machine
+  // (qemu:///system, no host) has nothing for them to reach: the server refuses
+  // them with "A host is required" and every outcome is that error. The Add form
+  // used to gate its prepare on mode === 'remote' for exactly this reason, and
+  // moving the action here must not drop the guard. The VM list is fine either
+  // way -- it goes over the connection URI, not SSH.
+  const overSsh = (a) => a.kind !== 'vms'
+  const local = !hv.host
+
   return (
     <Modal title={`Manage ${hv.name}`} onClose={onClose}>
       <div className="muted" style={{ marginTop: 0, fontSize: 12.5 }}>
         These run over SSH on <span className="mono">{(hv.username || 'root')}@{hv.host || 'this host'}</span>.
-        The read-only checks need sudo there; the password is used for that one call and never saved.
+        They need sudo there; the password is used for that one call and never saved.
       </div>
-      <Field label="Host password (used once — for sudo; or vault.NAME)">
-        <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" />
-      </Field>
-      <div className="row" style={{ gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
-        <button className="ghost sm" disabled={!!busy} onClick={listVms}
-          title="List the domains defined on this hypervisor (virsh list --all, read-only).
-Needs no password: it goes over the connection URI, not SSH sudo.">
-          {busy === 'vms' ? 'Working…' : '\u{1F5A5} VMs on this host'}
-        </button>
-        {ACTIONS.filter((a) => writable || !a[2]).map(([path, label, , title]) => (
-          <button key={path} className="ghost sm" title={title} disabled={!!busy}
-            onClick={() => run(path)}>{busy === path ? 'Working…' : label}</button>
+      {local ? (
+        <div className="faint" style={{ fontSize: 11.5, marginTop: 6 }}>
+          This record is <span className="mono">qemu:///system</span> on the machine SLEP runs
+          on, so the SSH jobs below do not apply to it. Listing its VMs still works.
+        </div>
+      ) : (
+        <Field label="Host password (used once — for sudo; or vault.NAME)">
+          <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" />
+        </Field>
+      )}
+      {/* flexShrink: 0 IS WHAT MAKES THIS SCROLL. The modal is `card modal col`,
+          and .col is display:flex — so every child is a flex item with the default
+          flex-shrink: 1. Against .modal's max-height:88vh the browser SHRANK this
+          list instead of overflowing, and the overflow:hidden that rounds its
+          corners then hid the rest: the list was sliced through the middle of a
+          row with no scrollbar anywhere. Reported as "I can't scroll through this
+          menu". Refusing to shrink lets the modal exceed its cap, which is what
+          .modal's own overflow:auto is for. */}
+      <div style={{ marginTop: 10, border: '1px solid var(--line)', borderRadius: 8,
+                    overflow: 'hidden', flexShrink: 0 }}>
+        {ACTIONS.filter((a) => writable || !a.writes).map((a, i) => (
+          <button key={a.path} onClick={() => fire(a)}
+            disabled={!!busy || (local && overSsh(a)) || (needsPw(a) && !pw.trim())}
+            title={local && overSsh(a)
+                     ? 'This record is for this machine, and these run over SSH'
+                     : (needsPw(a) && !pw.trim() ? 'Enter the host password first' : '')}
+            style={{
+              display: 'block', width: '100%', textAlign: 'left', background: 'none',
+              border: 'none', borderTop: i ? '1px solid var(--line)' : 'none',
+              padding: '10px 12px', cursor: busy ? 'default' : 'pointer', font: 'inherit',
+              opacity: busy && busy !== a.path ? 0.5 : 1,
+            }}>
+            <div style={{ fontSize: 13, fontWeight: 600 }}>
+              {busy === a.path ? 'Working… ' : ''}{a.label}
+            </div>
+            <div className="muted" style={{ fontSize: 11.5, marginTop: 2, whiteSpace: 'normal' }}>
+              {a.desc}
+            </div>
+          </button>
         ))}
       </div>
-      {busy && (
+      {/* A LOG, not a spinner. The step lines arrive as the host finishes each one,
+          so this is both the progress indicator and the record of what happened. */}
+      {(log || liveSteps.length > 0) && (
+        <div style={{ marginTop: 10 }}>
+          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <span className="faint" style={{ fontSize: 11.5 }}>
+              {busy ? `Working on ${hv.host || 'this host'}… ` : 'Finished. '}
+              {liveSteps.length} step(s) reported
+            </span>
+            <CopyButton label="Copy log" title="Copy everything the host printed"
+                        text={() => log} />
+          </div>
+          <pre ref={logRef} className="mono" style={{
+            marginTop: 4, maxHeight: 220, overflowY: 'auto', fontSize: 11.5, flexShrink: 0,
+            background: 'var(--bg-sunken, rgba(0,0,0,.25))', border: '1px solid var(--line)',
+            borderRadius: 6, padding: 8, whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+          }}>{log || 'Waiting for the host…'}</pre>
+        </div>
+      )}
+      {busy && !log && (
         <div className="muted" style={{ fontSize: 12.5, marginTop: 8 }}>
           Working on {hv.host || 'this host'}… installing packages over a slow link can take a few minutes.
         </div>

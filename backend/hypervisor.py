@@ -103,19 +103,45 @@ S() { printf 'SYSIBLE_STEP|%s|%s|%s\n' "$1" "$2" "$3"; }
 # the password unread would hand it to whatever ran next on the same stdin.
 SUDOPW=''
 if [ ! -t 0 ]; then read -r SUDOPW 2>/dev/null || SUDOPW=''; fi
+
+# EVERY privileged call gets the password, instead of one `sudo -v` priming a
+# ticket the rest rely on.
+#
+# That is what this used to do: validate once with `sudo -S -v`, wipe the
+# password, then run every step as `sudo -n` on the cached credential. Reported
+# from a real prepare, and the step list said it exactly:
+#
+#     ok  Administrative access   sudo accepted
+#     ok  Identify the distribution
+#     ok  CPU virtualisation
+#     X   Install KVM and libvirt  sudo: a password is required
+#
+# The validate proved the password was right and the very next sudo refused it.
+# A sudo ticket in a TTY-less, non-interactive ssh session is not something to
+# build on -- its keying depends on tty_tickets, on whether a terminal exists at
+# all, and on the sudo version -- and nothing here can check which of those
+# applied on somebody else's host. So the dependency is removed rather than
+# diagnosed: `sudo -S` reads the password from stdin, which is what it is for,
+# and giving it to each call costs nothing.
+#
+# Still never in argv and never in `ps`: it goes in on stdin every time. It is
+# held in a shell variable for the life of the script and wiped at the end,
+# which is strictly less exposure than a cached root credential sitting on the
+# host for the next fifteen minutes.
+_sudo() { printf '%s\n' "$SUDOPW" | sudo -S -p '' "$@"; }
+
 SUDO=''
 if [ "$(id -u)" -eq 0 ]; then
   S sudo already 'running as root'
 else
-  if printf '%s\n' "$SUDOPW" | sudo -S -p '' -v >/dev/null 2>&1; then
-    SUDO='sudo -n'
+  if _sudo -v >/dev/null 2>&1; then
+    SUDO='_sudo'
     S sudo ok 'sudo accepted'
   else
     S sudo failed 'This account cannot use sudo on the host (or the password was wrong). Making a host a hypervisor needs root to install packages.'
     exit 10
   fi
 fi
-SUDOPW=''
 
 # ------------------------------------------------------------ which distro is it
 ID=''; ID_LIKE=''; PRETTY_NAME=''
@@ -309,6 +335,103 @@ S verify ok "$v"
 # DIAGNOSE_SH reports the actual state of all three instead of guessing between
 # them; REPAIR_SH fixes whichever are wrong, idempotently.
 
+# WHAT "TEST THIS HOST" ASKS. Read-only throughout: it installs nothing, starts
+# nothing and defines nothing, so it is safe on a production hypervisor and safe
+# to run before preparing one.
+#
+# Asked for as "there's no way to test the hypervisor from here". The question an
+# operator actually has is not "can I open a TCP connection" but "is this a
+# working hypervisor, and if not, which part is missing" -- so this reports the
+# same chain Prepare builds, step by step, and the first failing line is the
+# answer.
+CHECK_STEP_LABELS = {
+    "ssh": "Reach the host",
+    "libvirt": "libvirt daemon",
+    "vms": "Virtual machines",
+}
+
+# Read-only readiness. POSIX sh. Same marker protocol as PROVISION_SH, and the
+# same stdin contract: the sudo password is the first and only line of stdin.
+CHECK_SH = r'''
+set -u
+S() { printf 'SYSIBLE_STEP|%s|%s|%s\n' "$1" "$2" "$3"; }
+SUDOPW=''
+if [ ! -t 0 ]; then read -r SUDOPW 2>/dev/null || SUDOPW=''; fi
+_sudo() { printf '%s\n' "$SUDOPW" | sudo -S -p '' "$@"; }
+
+# Reaching here at all means ssh worked, which is worth saying: it is the step
+# that fails most often and the one an operator can act on fastest.
+S ssh ok "reached $(hostname 2>/dev/null || echo 'the host') as $(id -un 2>/dev/null || echo '?')"
+
+# SUDO IS REPORTED, NEVER FATAL. Most of what follows needs no root, and a check
+# that stops at the first missing privilege answers less than the operator asked.
+SUDO=''
+if [ "$(id -u)" -eq 0 ]; then
+  S sudo already 'running as root'
+elif _sudo -v >/dev/null 2>&1; then
+  SUDO='_sudo'; S sudo ok 'password accepted'
+else
+  S sudo failed 'sudo refused the password -- the checks below ran unprivileged and may see less'
+fi
+
+OSID=''; OSLIKE=''
+if [ -r /etc/os-release ]; then
+  OSID="$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"' | head -1)"
+  OSLIKE="$(sed -n 's/^ID_LIKE=//p' /etc/os-release | tr -d '"' | head -1)"
+fi
+if [ -n "$OSID" ]; then
+  if [ -n "$OSLIKE" ]; then S os ok "$OSID (like $OSLIKE)"; else S os ok "$OSID"; fi
+else
+  S os failed 'no /etc/os-release -- cannot tell which package family this host uses'
+fi
+
+# Both halves, because they fail for different reasons and have different fixes:
+# no vmx/svm is a CPU or a firmware setting, a missing /dev/kvm is a module.
+if grep -Eq '(vmx|svm)' /proc/cpuinfo 2>/dev/null; then
+  if [ -e /dev/kvm ]; then
+    S virt ok 'hardware virtualisation present, /dev/kvm available'
+  else
+    S virt failed '/dev/kvm is missing -- the kvm module is not loaded, or virtualisation is disabled in firmware'
+  fi
+else
+  S virt failed 'this CPU reports no vmx/svm -- VMs here would be emulated, which is too slow to be worth building'
+fi
+
+if ! command -v virsh >/dev/null 2>&1; then
+  S libvirt failed 'virsh is not installed -- this host is not a hypervisor yet'
+  S pool failed 'not checked: libvirt is not installed'
+  S network failed 'not checked: libvirt is not installed'
+  S vms failed 'not checked: libvirt is not installed'
+else
+  V_OUT="$($SUDO virsh -c qemu:///system version 2>&1)" && V_OK=1 || V_OK=0
+  if [ "$V_OK" -eq 1 ]; then
+    S libvirt ok "$(printf '%s' "$V_OUT" | grep -i 'running hypervisor' | head -1 || printf 'answering')"
+  else
+    S libvirt failed "libvirtd is not answering: $(printf '%s' "$V_OUT" | head -1)"
+  fi
+  if [ "$V_OK" -eq 1 ]; then
+    PST="$($SUDO virsh -c qemu:///system pool-info default 2>/dev/null | sed -n 's/^State: *//p' | head -1)"
+    if [ -n "$PST" ]; then S pool ok "default pool is $PST"
+    else S pool failed 'no default storage pool -- there is nowhere to create disks'; fi
+    NST="$($SUDO virsh -c qemu:///system net-info default 2>/dev/null | sed -n 's/^Active: *//p' | head -1)"
+    if [ -n "$NST" ]; then
+      if [ "$NST" = "yes" ]; then S network ok 'default network is active'
+      else S network failed 'the default network is defined but not active -- VMs will get no address'; fi
+    else
+      S network failed 'no default network -- VMs will have nothing to attach to'
+    fi
+    NVM="$($SUDO virsh -c qemu:///system list --all --name 2>/dev/null | grep -c '[^[:space:]]' || true)"
+    S vms ok "${NVM:-0} defined on this host"
+  else
+    S pool failed 'not checked: libvirt is not answering'
+    S network failed 'not checked: libvirt is not answering'
+    S vms failed 'not checked: libvirt is not answering'
+  fi
+fi
+SUDOPW=''
+'''
+
+
 PERM_STEP_LABELS = {
     "qemu_user": "Which user the VMs run as",
     "pooldir": "Pool directory",
@@ -328,18 +451,52 @@ PERM_STEP_LABELS = {
 # group-own volumes to `id -gn $QU` while the diagnosis read the group out of
 # qemu.conf, so the repair could hand a file to a group the VM process is not in
 # and still report success.
+# THE SAME SUDO FIX AS PROVISION_SH, which this file had in one place and not
+# the other. The pattern below used to be `sudo -S -v` once, wipe the password,
+# then `sudo -n` for every call after it -- a dependency on a cached sudo ticket
+# whose keying in a TTY-less ssh session depends on tty_tickets, on whether a
+# terminal exists at all, and on the sudo version. Reported as "slep hypervisor
+# sudo passwords don't seem to be working"; PROVISION_SH was fixed and this was
+# missed, so storage permissions, fix permissions and why-no-IP went on failing
+# with "sudo: a password is required" one step after accepting the password.
+#
+# `sudo -S` reads the password from stdin, which is what it is for. Giving it to
+# every call costs nothing and removes the ticket from the picture entirely. It
+# stays out of argv and out of `ps` either way.
 _PREAMBLE_SH = r"""
 set -u
 S() { printf 'SYSIBLE_STEP|%s|%s|%s\n' "$1" "$2" "$3"; }
 SUDOPW=''
 if [ ! -t 0 ]; then read -r SUDOPW 2>/dev/null || SUDOPW=''; fi
+_sudo() { printf '%s\n' "$SUDOPW" | sudo -S -p '' "$@"; }
 SUDO=''
 if [ "$(id -u)" -ne 0 ]; then
-  if printf '%s\n' "$SUDOPW" | sudo -S -p '' -v >/dev/null 2>&1; then SUDO='sudo -n'
+  if _sudo -v >/dev/null 2>&1; then SUDO='_sudo'
   else S sudo failed 'Needs sudo on the host.'; exit 10; fi
 fi
-SUDOPW=''
 POOLDIR="${POOLDIR:-/var/lib/libvirt/images}"
+
+# APPEND AS ROOT WITHOUT HANDING THE DATA TO SUDO'S STDIN.
+#
+# _sudo feeds the password in on stdin, which is what removed the dependency on a
+# cached ticket -- but it also means `printf ... | $SUDO tee -a FILE` silently
+# loses its input: sudo consumes the password line, tee then reads EOF and writes
+# nothing, and every exit status along the way stays 0. That is exactly how the
+# apparmor rule stopped being written the moment this preamble changed.
+#
+# It was caught by CI, where these scripts actually execute against a temp dir,
+# and was invisible to every test that only reads their text -- which is most of
+# them, because the real ones need apparmor on the machine running them.
+#
+# So nothing pipes data into a privileged command any more. The text is an
+# ARGUMENT, and the redirection happens inside the privileged shell.
+_append_root() {   # _append_root <file> <text>
+  if [ -z "$SUDO" ]; then
+    printf '%s\n' "$2" >> "$1"
+  else
+    _sudo sh -c 'printf "%s\n" "$2" >> "$1"' _ "$1" "$2"
+  fi
+}
 """
 
 # How the VM process is actually credentialed, which is the whole crux:
@@ -371,7 +528,7 @@ as_qemu() {
   elif [ "$(id -u)" -eq 0 ]; then
     su -s /bin/sh "$QU" -c "$1" 2>/dev/null
   else
-    sudo -n -u "$QU" -g "$QG" sh -c "$1" 2>/dev/null
+    _sudo -u "$QU" -g "$QG" sh -c "$1" 2>/dev/null
   fi
 }
 """
@@ -505,7 +662,7 @@ if [ "$SET_REMEMBER" = "1" ]; then
     if $SUDO grep -qE '^[[:space:]]*remember_owner' /etc/libvirt/qemu.conf 2>/dev/null; then
       $SUDO sed -i 's/^[[:space:]]*remember_owner.*/remember_owner = 0/' /etc/libvirt/qemu.conf
     else
-      printf '\n# Set by Sysible SLEP: a base image shared by several VMs must not be\n# handed back to its original owner when one of them stops.\nremember_owner = 0\n' | $SUDO tee -a /etc/libvirt/qemu.conf >/dev/null
+      _append_root /etc/libvirt/qemu.conf "$(printf '\n# Set by Sysible SLEP: a base image shared by several VMs must not be\n# handed back to its original owner when one of them stops.\nremember_owner = 0')"
     fi
     now="$($SUDO sed -n 's/^[[:space:]]*remember_owner[[:space:]]*=[[:space:]]*\([0-9]\).*/\1/p' /etc/libvirt/qemu.conf | tail -1)"
     if [ "$now" = "0" ]; then
@@ -569,10 +726,10 @@ if [ "$FIX_APPARMOR" = "1" ]; then
     rule="  $POOLDIR/** rwk,"
     if $SUDO grep -q 'local/abstractions/libvirt-qemu' "$ABS" 2>/dev/null; then
       $SUDO mkdir -p "$(dirname "$ABS_LOCAL")"
-      printf '%s\n' "$rule" | $SUDO tee -a "$ABS_LOCAL" >/dev/null
+      _append_root "$ABS_LOCAL" "$rule"
       where="$ABS_LOCAL"
     else
-      printf '%s\n' "$rule" | $SUDO tee -a "$ABS" >/dev/null
+      _append_root "$ABS" "$rule"
       where="$ABS (previous kept as $ABS.sysible-bak)"
     fi
     $SUDO apparmor_parser -r "$ABS" >/dev/null 2>&1 || $SUDO systemctl reload apparmor >/dev/null 2>&1 || true
@@ -624,12 +781,12 @@ set -u
 S() { printf 'SYSIBLE_STEP|%s|%s|%s\n' "$1" "$2" "$3"; }
 SUDOPW=''
 if [ ! -t 0 ]; then read -r SUDOPW 2>/dev/null || SUDOPW=''; fi
+_sudo() { printf '%s\n' "$SUDOPW" | sudo -S -p '' "$@"; }
 SUDO=''
 if [ "$(id -u)" -ne 0 ]; then
-  if printf '%s\n' "$SUDOPW" | sudo -S -p '' -v >/dev/null 2>&1; then SUDO='sudo -n'
+  if _sudo -v >/dev/null 2>&1; then SUDO='_sudo'
   else S domains failed 'Needs sudo on the hypervisor to read the VM logs.'; exit 10; fi
 fi
-SUDOPW=''
 PREFIX="${PREFIX:-}"
 NET="${NET:-default}"
 CPUABORT=0

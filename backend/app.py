@@ -27,7 +27,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from . import (build_info, controller_import, db, engines, galaxy, gitops, hypervisor, infra, keydist,
                notifications, policy, projcfg, surveys, vault)
@@ -4388,6 +4388,30 @@ def _hypervisor_ssh_target(request: Request, body: dict, user: str, audit_tag: s
     host = infra._one_line(str(body.get("host") or "")).strip()
     if host and not re.fullmatch(r"[A-Za-z0-9._:\-\[\]]+", host):
         raise HTTPException(status_code=400, detail="That host name/IP looks invalid.")
+    # A TYPO IS NOT A DNS PROBLEM. The charset check above passes "172..16.100.138"
+    # -- it is all legal characters -- so a slipped keystroke went all the way to
+    # ssh and came back as
+    #     ssh: Could not resolve hostname 172..16.100.138: Name or service not known
+    # which reads as a name-resolution fault on a correct address and sends an
+    # operator to check DNS. Reported from a real host, with the double dot plainly
+    # visible in the message and nobody looking at it.
+    #
+    # An empty label cannot be resolved by anything, so it is a typo with certainty.
+    # IPv6 is untouched: it separates with ':' and '::', never '..'.
+    if host and (".." in host or host.startswith(".") or host.endswith(".")):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{host} is not a usable address — it has an empty part "
+                   f"(a doubled or stray dot). Check it for a typo.")
+    # All digits and dots means an IPv4 address was intended: no host name can end
+    # in an all-numeric label. Saying so here beats "Could not resolve hostname".
+    if host and re.fullmatch(r"[0-9.]+", host):
+        parts = host.split(".")
+        if len(parts) != 4 or any(not p.isdigit() or int(p) > 255 for p in parts):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{host} is not a valid IP address. An IPv4 address is four "
+                       f"numbers from 0 to 255, separated by single dots.")
     ssh_user = infra._one_line(str(body.get("user") or "root")).strip() or "root"
     if not re.fullmatch(r"[A-Za-z0-9._\-]+", ssh_user):
         raise HTTPException(status_code=400, detail="That SSH user looks invalid.")
@@ -4473,6 +4497,174 @@ def _run_on_hypervisor(host: str, ssh_user: str, port: str, pw: str, script: str
         if pw:
             last = last.replace(pw, "***")
     return False, "", (last[:400] or "The host didn't run the script (check the user, password and port).")
+
+
+def _stream_on_hypervisor(host: str, ssh_user: str, port: str, pw: str, script: str,
+                          env_prefix: str = "", timeout: int = 900):
+    """_run_on_hypervisor's twin, yielding the host's output AS IT ARRIVES.
+
+    The blocking one returns only when the host has finished, which for a provision
+    is up to fifteen minutes with nothing whatever on screen -- reported as
+    "preparing the host should show some kind of progress bar, terminal or logs or
+    something". The script already narrates itself one marker line per step; all
+    that was missing was a way for those lines to reach the browser before the end.
+
+    Same auth ladder as the blocking version (managed key first, password second)
+    and the same stdin contract. The fallback is visible rather than silent: a
+    first attempt that never ran the script says so in the stream, because by then
+    its output has already been sent and cannot be taken back.
+    """
+    import shutil
+    keyfile = ""
+    try:
+        keyfile = infra_hypervisor_key(user=ssh_user).get("keyfile") or ""
+    except Exception:  # noqa: BLE001 - no managed key yet is not fatal
+        keyfile = ""
+    remote = (env_prefix + "\n" + script) if env_prefix else script
+    common = ["-p", port, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+              "-o", "ConnectTimeout=15"]
+    attempts = []
+    if keyfile and os.path.exists(keyfile):
+        attempts.append(["ssh", "-i", keyfile, "-o", "BatchMode=yes",
+                         "-o", "PreferredAuthentications=publickey"] + common
+                        + [f"{ssh_user}@{host}", remote])
+    if pw and shutil.which("sshpass"):
+        attempts.append(["sshpass", "-e", "ssh", "-o", "PreferredAuthentications=password",
+                         "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1"]
+                        + common + [f"{ssh_user}@{host}", remote])
+    if not attempts:
+        yield ("No way in to the host: SLEP has no managed key on it yet and "
+               + ("`sshpass` isn't installed on the SLEP host, so a password can't be used either.\n"
+                  if pw else "no password was given. Install SLEP's key first, or supply a password.\n"))
+        return
+    env = dict(os.environ)
+    if pw:
+        env["SSHPASS"] = pw
+    deadline = time.time() + timeout
+    for idx, cmd in enumerate(attempts):
+        saw_mark = False
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+        except Exception as e:  # noqa: BLE001
+            yield f"Couldn't run it: {e}\n"
+            continue
+        try:
+            if p.stdin:
+                # The script reads the sudo password as its first line of stdin, so
+                # this is written and CLOSED before reading back -- leaving it open
+                # would hold a script that waits on EOF.
+                p.stdin.write((pw + "\n") if pw else "\n")
+                p.stdin.flush()
+                p.stdin.close()
+            for line in p.stdout or []:
+                if pw:
+                    line = line.replace(pw, "***")
+                if hypervisor.MARK in line:
+                    saw_mark = True
+                yield line
+                if time.time() > deadline:
+                    p.kill()
+                    yield (f"Timed out after {timeout}s on {ssh_user}@{host}:{port}. "
+                           "Installing packages on a slow link can take a while.\n")
+                    return
+        finally:
+            try:
+                p.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                p.kill()
+        if saw_mark:
+            return
+        if idx + 1 < len(attempts):
+            yield "That attempt did not run the script; trying again with the password.\n"
+    return
+
+
+@app.post("/infra/hypervisor-provision-stream")
+def infra_hypervisor_provision_stream(request: Request, body: dict = Body(...),
+                                      user: str = Depends(require_operator)):
+    """Exactly what /infra/hypervisor-provision does, narrated while it happens.
+
+    Same script, same validation, same marker protocol -- the difference is that
+    the response is the host's output as a stream rather than a summary after the
+    fact, so the browser can show each step as it lands and keep the raw log.
+
+    The caller parses the marker lines; everything else is the log. Kept as a
+    SEPARATE endpoint rather than a flag on the other one: the blocking version is
+    what every scripted caller and every test already uses, and its contract (one
+    JSON object, steps parsed server-side) should not change shape under them."""
+    host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user,
+                                                      "hypervisor_provision_vault_pw")
+    db.log_audit("hypervisor_provision_started", user, f"{ssh_user}@{host}:{port}")
+
+    def gen():
+        import json as _json
+        # NDJSON, with the step LABEL resolved here rather than in the browser.
+        # The script emits keys; the names for them live in hypervisor.STEP_LABELS
+        # and a copy of that table in JavaScript is a second source of truth that
+        # would drift the first time a step was added -- which is exactly how
+        # PERM_STEP_LABELS once ended up rendering "fixed_vols" at an operator.
+        steps = []
+        table = dict(hypervisor.STEP_LABELS)
+        yield _json.dumps({"type": "log",
+                           "text": f"Connecting to {ssh_user}@{host}:{port}"}) + "\n"
+        for chunk in _stream_on_hypervisor(host, ssh_user, port, pw,
+                                           hypervisor.PROVISION_SH, timeout=900):
+            for line in chunk.splitlines():
+                if line.startswith(hypervisor.MARK + "|"):
+                    parts = line.split("|", 3)
+                    if len(parts) >= 3:
+                        key = parts[1].strip()
+                        st = {"type": "step", "step": key,
+                              "label": table.get(key, key),
+                              "status": parts[2].strip(),
+                              "detail": parts[3].strip() if len(parts) > 3 else ""}
+                        steps.append(st)
+                        yield _json.dumps(st) + "\n"
+                        continue
+                if line.strip():
+                    yield _json.dumps({"type": "log", "text": line}) + "\n"
+        failed = [x for x in steps if x["status"] == "failed"]
+        if not steps:
+            out, ok = "The host reported no steps at all — see the log below.", False
+        elif failed:
+            out = "Stopped at: " + ", ".join(x["label"] for x in failed)
+            ok = False
+        else:
+            out, ok = "This host is a hypervisor now.", True
+        db.log_audit("hypervisor_provisioned", user,
+                     f"{ssh_user}@{host}:{port} — {len(steps)} steps, {len(failed)} failed")
+        yield _json.dumps({"type": "end", "ok": ok, "output": out}) + "\n"
+
+    # X-Accel-Buffering: the SLOP gateway proxies this, and a proxy that buffers
+    # turns a live log back into the fifteen minutes of silence this replaces.
+    return StreamingResponse(gen(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store",
+                                      "X-Accel-Buffering": "no"})
+
+
+@app.post("/infra/hypervisor-check")
+def infra_hypervisor_check(request: Request, body: dict = Body(...), user: str = Depends(current_user)):
+    """Is this host reachable, and is it actually a working hypervisor?
+
+    Read-only from end to end: it installs nothing, starts nothing and defines
+    nothing, so it is safe on a production hypervisor and safe to run before
+    preparing one. Reports ssh, sudo, the distribution, CPU virtualisation and
+    /dev/kvm, libvirtd, the default pool and network, and how many domains are
+    defined -- the same chain Prepare builds, so the first failing line names the
+    part that is missing.
+
+    Asked for as "there's no way to test the hypervisor from here"."""
+    host, ssh_user, port, pw = _hypervisor_ssh_target(request, body, user, "hypervisor_check_vault_pw")
+    ok, out, err = _run_on_hypervisor(host, ssh_user, port, pw, hypervisor.CHECK_SH, timeout=120)
+    if not ok:
+        return {"ok": False, "steps": [], "output": err}
+    steps = hypervisor.parse_steps(out, hypervisor.CHECK_STEP_LABELS)
+    failed = [s for s in steps if s["status"] == "failed"]
+    return {"ok": not failed, "steps": steps,
+            "output": ("This host is reachable and working as a hypervisor."
+                       if not failed else
+                       "Not ready yet: " + ", ".join(s["label"] for s in failed))}
 
 
 @app.post("/infra/hypervisor-provision")
