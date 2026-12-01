@@ -3383,23 +3383,55 @@ def run_log(run_id: int, request: Request, offset: int = 0, user: str = Depends(
 
 @app.post("/runs/{run_id}/cancel")
 def cancel_run(run_id: int, request: Request, user: str = Depends(require_operator)):
-    """Stop an in-flight run. Kills the engine's child process (its process group,
-    so terraform provider / ssh grandchildren go too) and records the run as
-    canceled. A run that hasn't started a child yet (queued, or between pipeline
-    steps) is flagged and marked canceled directly."""
+    """Stop an in-flight run -- or the whole sequence it belongs to.
+
+    Kills the engine's child process (its process group, so terraform provider /
+    ssh grandchildren go too) and records the run as canceled. A run that hasn't
+    started a child yet (queued, or between pipeline steps) is flagged and marked
+    canceled directly.
+
+    A PIPELINE IS SEVERAL RUNS AND THE LIST OFFERS ONE BUTTON. The Runs list shows
+    a sequence as a single row, "#37-41", and aims Stop at the group's FIRST run.
+    This used to begin by returning early when that run was already finished:
+
+        if r.get("status") in ("success", "failed", "canceled"):
+            return {"status": r["status"]}   # already finished
+
+    So on a sequence whose first step had succeeded -- the normal case, since the
+    steps run in order -- Stop did nothing whatsoever, while a later step went on
+    running. Reported as "I clicked stop on this run and it didn't work" against a
+    group reading terraform success / terraform RUNNING / inventory queued /
+    ansible queued.
+
+    Stopping any member of a group therefore stops every member of it that is
+    still in flight, which is what the one button in front of the operator is
+    understood to mean. "Nothing to stop" is now answered by the state of the whole
+    group rather than of whichever run the row happened to name, and the ids that
+    were acted on come back so the console can say what it did.
+    """
     # Org guard: without it any operator could cancel another tenant's in-flight run.
     r = _guard_run(request, run_id, "operator")
-    if r.get("status") in ("success", "failed", "canceled"):
-        return {"status": r["status"]}   # already finished — nothing to stop
     from .runners import _common
-    live = _common.request_stop(run_id)
-    if not live:
-        # Nothing streaming yet (queued step): mark it canceled so the sequence
-        # and the console reflect it immediately; the runner sees the flag and
-        # skips it if it was about to start.
-        db.set_run_status(run_id, "canceled", finished=int(time.time()))
-    db.log_audit("run_canceled", user, f"#{run_id} {r.get('kind')} '{r.get('target')}'")
-    return {"status": "canceling"}
+    # Every run of this launch; a single run is a group of one. Siblings share the
+    # project, which _guard_run has already checked.
+    gid = str(r.get("group_id") or "")
+    members = db.runs_in_group(gid) if gid else [r]
+    active = [m for m in members if m.get("status") in db.ACTIVE_RUN_STATES]
+    if not active:
+        # Genuinely finished -- the whole sequence, not just the row's first step.
+        return {"status": r["status"], "stopped": []}
+    stopped = []
+    for m in active:
+        # The flag goes in either way: it is what stops the pipeline's own thread
+        # starting the steps that come after this one.
+        if not _common.request_stop(m["id"]):
+            db.set_run_status(m["id"], "canceled", finished=int(time.time()))
+        stopped.append(m["id"])
+    db.log_audit("run_canceled", user,
+                 f"#{run_id} {r.get('kind')} '{r.get('target')}'"
+                 + (f" — stopped {len(stopped)} run(s) of its sequence: "
+                    + ", ".join(f"#{i}" for i in stopped) if gid else ""))
+    return {"status": "canceling", "stopped": stopped}
 
 
 @app.post("/runs/{run_id}/rerun")
