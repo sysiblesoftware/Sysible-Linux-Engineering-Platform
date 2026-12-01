@@ -224,3 +224,24 @@ def test_a_flow_mapping_inside_a_block_is_fine(tmp_path):
         "        - ansible.builtin.service: { name: chronyd, state: started, enabled: true }\n"
         "      become: true\n")
     assert why_not_a_playbook(tmp_path, "p.yaml") is None
+
+
+def test_the_refusal_says_it_read_the_saved_file(tmp_path):
+    """The operator is looking at an editor; this read a file.
+
+    The IDE marks unsaved work with one bullet after the filename and by the Save
+    button reading "Save" instead of "Saved", and Autosave is off unless switched
+    on -- so a buffer that is perfectly good YAML can be on screen while the saved
+    bytes are the broken ones. Without this clause the refusal cannot be checked
+    from where the operator is sitting, which is precisely how one of these went:
+    the file reconstructed from the editor parsed cleanly and was still refused.
+    """
+    (tmp_path / "p.yaml").write_text("---\n- name: x\n  hosts: all\n  tasks:\n\t- a\n")
+    msg = why_not_a_playbook(tmp_path, "p.yaml")
+    assert msg and "saved on disk" in msg, msg
+
+
+def test_the_multi_document_refusal_says_it_too(tmp_path):
+    (tmp_path / "p.yaml").write_text("---\n- a: 1\n---\n- b: 2\n")
+    msg = why_not_a_playbook(tmp_path, "p.yaml")
+    assert msg and "saved on disk" in msg, msg

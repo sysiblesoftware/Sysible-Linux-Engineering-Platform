@@ -65,6 +65,17 @@ _TolerantLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
 _TolerantLoader.add_multi_constructor("tag:", lambda loader, suffix, node: None)
 
 
+# Said on every parse failure, because the operator is looking at an EDITOR and
+# this read a FILE. The IDE marks unsaved work with a single bullet after the
+# filename and by the Save button reading "Save" rather than "Saved"; Autosave is
+# a toggle, off unless turned on. So a buffer that is perfectly good YAML can sit
+# in front of someone while the saved bytes are the broken ones -- and then this
+# refusal cannot be checked from where they are sitting. It cost a round trip
+# exactly once: a file that parsed cleanly when reconstructed from the editor was
+# still being refused, because the two were not the same bytes.
+_ON_DISK = " This is the file as saved on disk; unsaved editor changes are not in it."
+
+
 def _why_the_yaml_will_not_parse(target: str, e) -> str:
     """The parser's own complaint, WITH the line and column.
 
@@ -102,15 +113,17 @@ def _why_the_yaml_will_not_parse(target: str, e) -> str:
         # unclosed and must not be described as such.
         return (f"{target!r} contains more than one YAML document -- a second '---' "
                 f"starts another one{where}. A playbook is a single document holding "
-                f"one list of plays, so remove the extra '---' or split the file.")
+                f"one list of plays, so remove the extra '---' or split the file."
+                + _ON_DISK)
 
     if pm is not None and cm is not None and cm.line != pm.line:
         where += f" (what began at line {cm.line + 1} is never closed)"
 
     return (f"{target!r} could not be parsed as YAML{where}"
             + (f": {detail}." if detail else ".")
-            + " ansible-playbook would stop at the same place. (If this is not the "
-              "file you meant, an Ansible step's target is the playbook to run.)")
+            + " ansible-playbook would stop at the same place." + _ON_DISK
+            + " (If this is not the file you meant, an Ansible step's target is the "
+              "playbook to run.)")
 
 
 def why_not_a_playbook(workdir, target: str):
