@@ -19,6 +19,11 @@ import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
 // host action -- and is never written down. Saving one would create a store of
 // SSH passwords to operator-chosen hosts, which is a much bigger thing than
 // saving some typing.
+// Is this the host refusing our credentials, rather than any other failure?
+// Only this case has a remedy on the screen, so only this case may offer one --
+// an offer to install a key in answer to "network is unreachable" would be noise.
+const _isAuthRefusal = (s) => /permission denied|publickey|authentication fail/i.test(String(s || ''))
+
 export default function Hypervisors() {
   const [rows, setRows] = useState([])
   const [add, setAdd] = useState(false)
@@ -130,6 +135,16 @@ function HypervisorForm({ hv, onClose, onDone }) {
   // finished -- which is what the old in-dialog prepare was added to avoid, and
   // what must not come back now that it has moved to Manage.
   const [savedNote, setSavedNote] = useState('')
+  // ASK FOR THE PASSWORD EXACTLY WHEN ONE IS NEEDED, which is what the note under
+  // the URI promises. "Refresh from the host" reaches libvirt over qemu+ssh, and
+  // that authenticates with SLEP's managed KEY alone -- there is no password path
+  // in it at all. So on a host that has not been given the key yet it fails with
+  //   Permission denied (publickey,password)
+  // and this screen, which has no password anywhere, offered nothing to do about
+  // it. Observed as "on this screen there's no password".
+  const [keyFix, setKeyFix] = useState('')     // the refusal text, when that is why
+  const [keyPw, setKeyPw] = useState('')
+  const [keyRes, setKeyRes] = useState(null)
   const [saving, setSaving] = useState('')
   // THE RECORD WE JUST CREATED, so a second click does not add a second host.
   //
@@ -156,8 +171,13 @@ function HypervisorForm({ hv, onClose, onDone }) {
       if (!(d.networks || []).length && !(d.pools || []).length) {
         setDiscNote(d.output || 'Nothing to list yet — prepare the host first, then refresh.')
       }
+      // The host answered, so whatever was refused before is not refused now.
+      if ((d.networks || []).length || (d.pools || []).length) setKeyFix('')
+      else if (_isAuthRefusal(d.output)) setKeyFix(d.output)
     } catch (e) {
-      setDiscNote('Could not ask that host: ' + String(e.message || e))
+      const msg = String(e.message || e)
+      setDiscNote('Could not ask that host: ' + msg)
+      if (_isAuthRefusal(msg)) setKeyFix(msg)
     } finally { setDisc('') }
   }
 
@@ -267,6 +287,54 @@ function HypervisorForm({ hv, onClose, onDone }) {
         )}
       </div>
       {discNote && <div className="faint" style={{ fontSize: 11.5, marginTop: 2 }}>{discNote}</div>}
+      {/* THE ONE PASSWORD THIS SCREEN EVER NEEDS, and only once the host has said
+          it needs it. Reaching libvirt uses SLEP's managed key alone, so a host
+          that has not been given the key refuses with "Permission denied
+          (publickey,password)" and nothing here could put that right. */}
+      {keyFix && mode === 'remote' && !!host.trim() && (
+        <div style={{ marginTop: 8, padding: 10, border: '1px solid var(--line)', borderRadius: 8 }}>
+          <div style={{ fontSize: 12.5, color: 'var(--danger)' }}>
+            ✗ {host.trim()} refused SLEP's key.
+          </div>
+          <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+            Give the host password once and SLEP installs its key; after that this host
+            needs no password again. The password is used for this one call and is never saved.
+          </div>
+          <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
+            <Field label="Host password (used once; or vault.NAME)">
+              <input type="password" value={keyPw} autoComplete="off"
+                     onChange={(e) => setKeyPw(e.target.value)} />
+            </Field>
+            <button className="primary sm" style={{ whiteSpace: 'nowrap' }}
+                    disabled={saving === 'key' || !keyPw.trim()}
+                    onClick={() => wrap(async () => {
+              setSaving('key'); setKeyRes(null)
+              try {
+                const r = await api('infra/install-hypervisor-key', {
+                  method: 'POST',
+                  json: { host: host.trim(), user: username.trim() || 'root', password: keyPw.trim() },
+                })
+                setKeyRes(r)
+                if (r && r.ok !== false) {
+                  setKeyPw(''); setKeyFix('')
+                  // It worked, so the thing that just failed should now succeed --
+                  // doing it here saves the operator pressing Refresh to find out.
+                  await listNetsPools()
+                }
+              } catch (e) {
+                setKeyRes({ ok: false, output: String(e.message || e) })
+              } finally { setSaving('') }
+            })}>{saving === 'key' ? 'Installing…' : '\u{1F510} Install SLEP\u2019s key'}</button>
+          </div>
+          {keyRes && (
+            <div style={{ fontSize: 12.5, marginTop: 4,
+                          color: keyRes.ok === false ? 'var(--danger)' : 'var(--green-bright)' }}>
+              {keyRes.ok === false ? '✗ ' : '✓ '}
+              <span className="muted" style={{ whiteSpace: 'pre-wrap' }}>{keyRes.output}</span>
+            </div>
+          )}
+        </div>
+      )}
       {node}
       <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
         <button className="ghost sm" disabled={!!saving} onClick={onClose}>

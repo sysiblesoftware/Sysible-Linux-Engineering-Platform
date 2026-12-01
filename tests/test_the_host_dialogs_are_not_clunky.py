@@ -251,3 +251,74 @@ def test_the_summary_does_not_contradict_the_controls_under_it():
         "offers two lines below")
     assert "this project" in block, (
         "it does not say which settings belong to the project rather than the host")
+
+
+# ---------------------------------------------------------------------------
+# THE ONE PASSWORD THE EDIT SCREEN EVER NEEDS
+# ---------------------------------------------------------------------------
+# Observed on the Edit dialog: "on this screen there's no password".
+#
+# It was true and it mattered. "Refresh from the host" reaches libvirt over
+# qemu+ssh, and /infra/hypervisor-networks runs virsh against that URI -- which
+# authenticates with SLEP's managed KEY alone; there is no password path in it.
+# So a host that has not been given the key refuses with
+#
+#     Permission denied (publickey,password)
+#
+# and the screen rendered that as a faint note with nothing to do about it, while
+# the text two lines above promised a password would be asked for "only when one
+# is genuinely needed". This is the same dead end as the Build-infrastructure
+# panel naming a button that was not on screen.
+
+def test_the_edit_screen_can_install_the_key_when_it_is_refused():
+    form = VIEW[VIEW.index("function HypervisorForm"):VIEW.index("const ACTIONS")]
+    assert "infra/install-hypervisor-key" in form, (
+        "a host that refuses SLEP's key still cannot be given one from here, so "
+        "'Refresh from the host' has no way to ever succeed")
+    assert "setKeyFix('')" in form, (
+        "the offer is never withdrawn, so it stays on screen after it worked")
+
+
+def test_it_asks_only_once_the_host_has_refused():
+    """The note under the URI promises a password is asked for only when one is
+    genuinely needed. A field standing there permanently would break that."""
+    form = VIEW[VIEW.index("function HypervisorForm"):VIEW.index("const ACTIONS")]
+    assert "{keyFix && mode === 'remote' && !!host.trim() && (" in form, (
+        "the password block is not gated on an actual refusal from a real remote "
+        "host, so it is either always there or there for the local machine")
+
+
+def test_only_a_credential_refusal_is_offered_a_key():
+    """An offer to install a key in answer to "network is unreachable" is noise.
+    Checked against the messages these hosts really produce:
+
+        Permission denied (publickey,password).                      -> offer
+        Cannot recv data: Permission denied, please try again.        -> offer
+        connect to host 172.16.100.138 port 22: Connection refused    -> no
+        Could not resolve hostname 172..16.100.138                    -> no
+        Cannot recv data: Connection reset by peer                    -> no
+        Host key verification failed.                                 -> no
+    """
+    import re as _re
+    m = _re.search(r"const _isAuthRefusal = \(s\) => /([^/]+)/i", VIEW)
+    assert m, "nothing distinguishes a credential refusal from any other failure"
+    pat = _re.compile(m.group(1), _re.I)
+    for msg in ("sysible@10.0.0.5: Permission denied (publickey,password).",
+                "error: Cannot recv data: Permission denied, please try again."):
+        assert pat.search(msg), f"a real refusal is not recognised: {msg!r}"
+    for msg in ("ssh: connect to host 10.0.0.5 port 22: Connection refused",
+                "ssh: Could not resolve hostname 10..0.0.5: Name or service not known",
+                "error: Cannot recv data: Connection reset by peer",
+                "Host key verification failed.",
+                "net-list failed"):
+        assert not pat.search(msg), f"a non-credential failure offers a key: {msg!r}"
+
+
+def test_the_refresh_is_retried_once_the_key_is_in():
+    """Installing the key fixes the very thing that just failed; making the
+    operator press Refresh again to discover that is the same question twice."""
+    form = VIEW[VIEW.index("function HypervisorForm"):VIEW.index("const ACTIONS")]
+    i = form.index("infra/install-hypervisor-key")
+    assert "await listNetsPools()" in form[i:i + 900], (
+        "the key is installed and nothing re-asks the host, so the screen still "
+        "shows the refusal that is no longer true")

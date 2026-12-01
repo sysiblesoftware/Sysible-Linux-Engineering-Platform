@@ -29,6 +29,19 @@ VIEW = SRC / "views" / "Hypervisors.jsx"
 APP = SRC / "App.jsx"
 
 
+def _code(src: str) -> str:
+    """The view with its comments removed.
+
+    These files explain themselves at length and those notes QUOTE the UI they
+    describe -- including labels that have since been removed. An assertion
+    against the raw text therefore passes or fails on prose. That has now bitten
+    this file twice, so anything checking for the ABSENCE of a control, or the
+    position of one, goes through here."""
+    import re as _re
+    out = _re.sub(r"/\*.*?\*/", "", src, flags=_re.S)
+    return "\n".join(l for l in out.split("\n") if not l.lstrip().startswith("//"))
+
+
 @pytest.fixture(scope="module")
 def view():
     return VIEW.read_text(encoding="utf-8")
@@ -358,21 +371,35 @@ def test_the_port_cannot_be_a_word(view):
         "the Port field still accepts anything that can be typed"
 
 
-def test_preparing_comes_before_listing(view):
+def test_an_unprepared_host_is_not_asked_for_what_it_has_not_got(view):
     """Reported, with a screenshot of the dialog and the error it produced:
     "You have to prepare the host before you can list the network and storage.
     Why would this button make any sense".
 
-    It did not. The listing button sat ABOVE the prepare step, and the only thing
-    an unprepared host can answer with is
-    "failed to connect to the hypervisor ... Permission denied" -- which is what
-    the screenshot showed. Preparing is what CREATES the default network and pool,
-    so it has to come first."""
-    form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    prepare = form.index("Prepare this host now")
-    listing = form.index("Refresh from the host")
-    assert prepare < listing, \
-        "the host can still be asked for its networks before anything has made them"
+    Preparing is what CREATES the default network and pool, so asking an
+    unprepared host to list them can only ever answer "failed to connect to the
+    hypervisor ... Permission denied". The fix then was to put the prepare step
+    above the listing button. Preparing has since left this dialog entirely, so
+    ordering is no longer the thing to check: what has to be true is that the
+    screen SAYS an unprepared host has nothing to list, and points at where
+    preparing is done.
+
+    THIS TEST WAS PASSING ON A COMMENT. It looked for the literal "Prepare this
+    host now", and when the checkbox was removed the note recording WHY it was
+    removed still quoted that label -- so the assertion went on comparing
+    positions of prose. It only surfaced when unrelated text shifted the offsets
+    and the comparison flipped. Comments are stripped here for that reason."""
+    code = _code(view)
+    form = code[code.index("function HypervisorForm"):code.index("const ACTIONS")]
+    assert "Prepare this host now" not in form, (
+        "the prepare checkbox is back in the form; preparing a host acts on the "
+        "SAVED record, so doing it from here prepares an address the operator may "
+        "have just corrected")
+    assert "Refresh from the host" in form, "the listing button is gone entirely"
+    assert "has no network or pool to list" in form, (
+        "nothing tells the operator why an unprepared host lists nothing, so the "
+        "button still looks broken rather than premature")
+    assert "Manage" in form, "it does not say where preparing is actually done"
 
 
 def test_a_successful_prepare_reads_back_what_it_created(view):
