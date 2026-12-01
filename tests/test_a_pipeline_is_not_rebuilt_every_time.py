@@ -223,3 +223,35 @@ def test_running_is_never_gated_on_the_name():
     body = _code(_modal_body())
     run = body[body.index('className="primary"'):]
     assert "disabled" not in run[:220], "the Run button grew a disabled condition: " + run[:220]
+
+
+# --------------------------------- a stale error must not be mistaken for a new one
+
+def test_editing_the_sequence_clears_the_last_error():
+    """useErr clears only on the next wrap(). Save is disabled until the sequence is
+    named, so clicking it runs nothing and clears nothing -- which left a failed
+    Run's error parked directly above the Save button, reading as Save's own output.
+    Reported twice as "the save button isn't working" over a message that belonged to
+    a Run attempt several edits earlier. Editing the sequence must retire it."""
+    body = _code(_modal_body())
+    assert "const { wrap, node, setErr } = useErr()" in body, \
+        "PipelineModal does not take setErr, so it cannot retire a stale error"
+    m = re.search(r"const upd = \(i, patch\) => \{([^\n]*)", body)
+    assert m and "setErr('')" in m.group(1), \
+        "changing a step leaves the previous error on screen: " + (m.group(1) if m else "no upd")
+
+
+def test_naming_the_sequence_clears_the_last_error():
+    """The name box is the one control that turns Save on. Typing in it is the exact
+    moment the operator is about to read the area the stale error occupies."""
+    body = _code(_modal_body())
+    m = re.search(r"<input value=\{name\} onChange=\{\(e\) => \{([^}]*)\}", body)
+    assert m, "the name input's onChange is not a block that could clear the error"
+    assert "setErr('')" in m.group(1), m.group(1)
+
+
+def test_adding_a_step_clears_the_last_error():
+    body = _code(_modal_body())
+    m = re.search(r"const add = \(\) => \{([^\n]*)", body)
+    assert m and "setErr('')" in m.group(1), \
+        "adding a step leaves the previous error on screen"

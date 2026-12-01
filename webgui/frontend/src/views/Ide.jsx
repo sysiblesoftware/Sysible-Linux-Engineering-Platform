@@ -1274,7 +1274,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
     limit: st.kind === 'ansible' ? (st.limit || '').trim() : '',
     start_at_task: st.kind === 'ansible' ? (st.startAt || '').trim() : '',
   }))
-  const { wrap, node } = useErr()
+  const { wrap, node, setErr } = useErr()
 
   const [files, setFiles] = useState([])   // project files → target autocomplete
   // Load inventories; re-called on dropdown focus so one created since the modal
@@ -1333,8 +1333,14 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
     if (newInvStep != null) upd(newInvStep, { inventory_id: String(d.id) })
     setNewInvStep(null)
   }
-  const upd = (i, patch) => setSteps((s) => s.map((st, j) => (j === i ? { ...st, ...patch } : st)))
-  const add = () => setSteps((s) => [...s, blank({ inventory_id: invs[0] ? String(invs[0].id) : '' })])
+  // Editing the sequence invalidates whatever the last attempt complained about.
+  // useErr clears only on the NEXT wrap(), so a failed Run left its error parked
+  // directly above the Save button, where it reads as Save's own output -- and Save
+  // is disabled until the sequence is named, so clicking it ran nothing and cleared
+  // nothing. Reported twice as "the save button isn't working", over a message that
+  // belonged to a Run attempt several edits earlier.
+  const upd = (i, patch) => { setErr(''); setSteps((s) => s.map((st, j) => (j === i ? { ...st, ...patch } : st))) }
+  const add = () => { setErr(''); setSteps((s) => [...s, blank({ inventory_id: invs[0] ? String(invs[0].id) : '' })]) }
   const del = (i) => setSteps((s) => (s.length > 1 ? s.filter((_, j) => j !== i) : s))
   const move = (i, d) => setSteps((s) => { const a = [...s]; const j = i + d; if (j < 0 || j >= a.length) return a;[a[i], a[j]] = [a[j], a[i]]; return a })
   const defTarget = (k) => (k === 'terraform' ? 'apply' : k === 'inventory' ? 'from VMs' : k === 'enroll' ? '→ Controller' : 'site.yml')
@@ -1453,7 +1459,8 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
         </label>
       </div>
       <Field label="Save this sequence as (optional)">
-        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. web-tier full cadence" />
+        <input value={name} onChange={(e) => { setName(e.target.value); setErr('') }}
+               placeholder="e.g. web-tier full cadence" />
       </Field>
       {savedNote && <div className="muted" style={{ fontSize: 12.5, marginBottom: 8 }}>{savedNote}</div>}
       {node}

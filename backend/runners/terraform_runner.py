@@ -63,6 +63,68 @@ _AGENT_REFRESH_ERR = (
 )
 
 
+# The dmacvicar provider's lease timeout. Its own message is five numbered
+# questions -- domain running? interface addressed? libvirt networking? DHCP on
+# this network? guest agent for bridge mode? -- and every one of them is about
+# networking. The answer frequently is not. The generated domain's serial console
+# is a pty and a pty is not retained, but /var/log/libvirt/qemu/<name>.log keeps
+# qemu's own stderr for every started domain, and that is where a real cause such
+# as "Could not open ...qcow2: Permission denied" sits while the operator is being
+# sent to look at DHCP.
+#
+# SLEP already has a read-only diagnostic that reads exactly that (hypervisor.
+# WHY_NO_IP_SH, surfaced as "Why did a VM get no IP?"), and the run log said
+# nothing about it -- so the operator got the five questions and no hint that the
+# answer was one click away.
+_NO_IP_ERR = ("couldn't retrieve IP address of domain",)
+
+
+def _no_ip_already_excluded(project_id: int) -> list[str]:
+    """Causes of the lease timeout this project's OWN Terraform already rules out.
+
+    Worth saying, because each one sends the operator somewhere different and two
+    of the three are invisible in the error. Read from main.tf rather than assumed
+    from the generator stamp: a hand-edited file is still the file that ran.
+    """
+    import re
+    try:
+        text = (db.project_dir(project_id) / "main.tf").read_text()
+    except OSError:
+        return []
+    out = []
+    if "host-passthrough" in text:
+        out.append("the VMs are given the host CPU, so this is not the glibc abort at boot "
+                   "that hits Rocky/Alma 9+, Arch and openSUSE on an emulated CPU")
+    if not re.search(r"\n[ \t]*qemu_agent[ \t]*=[ \t]*true", text):
+        out.append("no VM forces address detection through the QEMU guest agent, so the "
+                   "DHCP lease is being read the way it should be")
+    return out
+
+
+def _no_ip_guidance(project_id: int) -> list[str]:
+    """Run-log lines pointing at the diagnostic built for this exact failure."""
+    lines = [
+        "",
+        "-- SLEP: a VM was created and started but never appeared in the DHCP lease table,",
+        "--   so the provider gave up waiting for its address. The five suggestions above",
+        "--   are all about networking, and the cause often is not: the generated domain's",
+        "--   console is a pty and is not retained, but qemu's own stderr is kept for every",
+        "--   started VM in /var/log/libvirt/qemu/<name>.log, and the provider never reads it.",
+        "--",
+        "--   Hypervisors → Manage → “Why did a VM get no IP?” reads each VM's state, its",
+        "--   DHCP lease, that qemu log and any AppArmor/SELinux denial, and says which one",
+        "--   explains it. It changes nothing. For the commonest cause — a VM that cannot",
+        "--   open its own disk — “Check storage permissions” reports it (read-only) and",
+        "--   “Fix permissions” repairs it.",
+    ]
+    ruled = _no_ip_already_excluded(project_id)
+    if ruled:
+        lines.append("--")
+        lines.append("--   Already ruled out by this project's own Terraform:")
+        lines += [f"--     • {r}" for r in ruled]
+    return lines
+
+
 def _orphan_cloudinit_isos(log_path) -> list[str]:
     """Volume names from any 'storage volume '<name>' exists already' errors in the
     run log — the cloud-init ISOs a partial apply orphaned. De-duplicated, ISOs only
@@ -618,6 +680,12 @@ def launch(run_id: int) -> None:
             emit("-- earlier release) and the agent isn't connected, so the refresh can't run.")
             emit(f"-- retrying {action} with -refresh=false to drop that expectation --\n")
             rc = run_action(upgrade=False, refresh=False)
+
+        # Said LAST, after every self-heal has had its turn, so a retry that
+        # succeeded never prints advice about a failure that no longer exists.
+        if rc != 0 and action == "apply" and _log_has(_NO_IP_ERR):
+            for _ln in _no_ip_guidance(run["project_id"]):
+                emit(_ln)
 
         # After a successful apply of a Create-Infrastructure project, read the new
         # VMs into the project's own inventory automatically — so they're immediately
