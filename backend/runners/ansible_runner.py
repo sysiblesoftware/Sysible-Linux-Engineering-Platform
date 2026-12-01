@@ -729,6 +729,45 @@ def launch(run_id: int) -> None:
             if not projcfg.defines(run["project_id"], "defaults", "host_key_checking"):
                 env.setdefault("ANSIBLE_HOST_KEY_CHECKING", "False")
             env.setdefault("ANSIBLE_FORCE_COLOR", "1")
+            # TERM=dumb, so systemd never writes its OSC 3008 context markers into
+            # the middle of a module's output.
+            #
+            # systemd 258 emits an OSC sequence whenever a TTY context opens or
+            # closes -- its NEWS says contexts are generated "whenever PAM TTY
+            # sessions start or end", and pam_systemd writes it with
+            #
+            #     loop_write(STDOUT_FILENO, osc, SIZE_MAX)
+            #
+            # i.e. straight to fd 1, NOT to a terminal device. For `ssh host cmd`
+            # fd 1 is the channel carrying the module's stdout, so the session-close
+            # marker lands immediately after the module's JSON and ansible reports
+            #
+            #     Module invocation had junk after the JSON data: ]3008;end=<id>\
+            #
+            # on every single task. It showed up on Arch first because Arch ships
+            # systemd 258 while Rocky 9 and Leap 15.6 do not -- but this is the
+            # direction every distro is moving, so it is not an Arch quirk to wait
+            # out. It only bites under `become`, because ansible forces a pty
+            # (ssh -tt) for privilege escalation and pam_systemd's other early-out
+            # is `if (!isatty_safe(STDOUT_FILENO)) return PAM_SUCCESS`.
+            #
+            # pam_systemd has no option to turn this off (its parse_argv knows only
+            # debug= and the session class/type), so the supported lever is the
+            # other early-out in open_osc_context():
+            #
+            #     const char *e = sym_pam_getenv(pamh, "TERM");
+            #     if (!e) e = getenv("TERM");
+            #     if (streq_ptr(e, "dumb")) return PAM_SUCCESS;
+            #
+            # ssh forwards TERM when it allocates a pty, so setting it here reaches
+            # the guest's PAM stack and suppresses the sequence at the source --
+            # no file edited on any VM, nothing to re-apply after a systemd update,
+            # and it works on hosts SLEP did not build. Set unconditionally rather
+            # than setdefault: the inherited value is the thing causing this.
+            #
+            # This does NOT dull SLEP's own log: ANSIBLE_FORCE_COLOR above makes
+            # ansible colour its output regardless of TERM.
+            env["TERM"] = "dumb"
             # Offer SLEP's managed key as an extra ssh identity for infra VMs (see
             # above): appended to every target ssh invocation, so a mismatched
             # operator key still yields to the baked-in managed key.
