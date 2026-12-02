@@ -165,3 +165,42 @@ def test_another_project_is_not_blocked(client):
     db.create_run(a, "terraform", "apply", created_by="t")
     assert db.active_run_for_project(a) is not None
     assert db.active_run_for_project(b) is None, "an unrelated project was blocked too"
+
+
+# ------------------------------------------------- the sentence has to be a sentence
+
+@pytest.mark.parametrize("group_id,status", [("", "running"), ("g1", "queued"), ("g1", "running")])
+def test_the_refusal_reads_as_english(monkeypatch, group_id, status):
+    """The first version spliced a fragment into one sentence and produced
+
+        Run #1 (terraform apply) is still queued of a running sequence on this project.
+
+    which is the first thing the operator reads about the refusal. Built per case
+    now, so each combination is a sentence rather than a template that happens to
+    fit one of them."""
+    monkeypatch.setattr(db, "active_run_for_project",
+                        lambda pid: {"id": 1, "kind": "terraform", "target": "apply",
+                                     "status": status, "group_id": group_id})
+    with pytest.raises(appmod.HTTPException) as e:
+        appmod._assert_no_active_run(1)
+    d = e.value.detail
+    for bad in ("queued of a", "running of a", "of a running sequence"):
+        assert bad not in d, f"ungrammatical: {d}"
+    assert d.startswith("Run #1 (terraform apply) is "), d
+    assert ".." not in d and " ," not in d and ", then start this. " not in d.replace(
+        "Runs, then start this. ", ""), d
+
+
+def test_a_sequence_and_a_lone_run_are_described_differently(monkeypatch):
+    """A queued step of a live sequence and a lone queued run need different advice:
+    one is waited out, the other is stopped."""
+    def detail(group_id):
+        monkeypatch.setattr(db, "active_run_for_project",
+                            lambda pid: {"id": 7, "kind": "ansible", "target": "site.yml",
+                                         "status": "queued", "group_id": group_id})
+        with pytest.raises(appmod.HTTPException) as e:
+            appmod._assert_no_active_run(1)
+        return e.value.detail
+    seq, lone = detail("g1"), detail("")
+    assert "sequence" in seq and "stops them all" in seq, seq
+    assert "sequence" not in lone, lone

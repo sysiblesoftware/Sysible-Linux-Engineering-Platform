@@ -2626,14 +2626,23 @@ def _assert_no_active_run(project_id: int) -> None:
     if not act:
         return
     what = " ".join(x for x in (act.get("kind"), act.get("target")) if x).strip()
-    seq = " of a running sequence" if act.get("group_id") else ""
+    # Built per case rather than by splicing a fragment into one sentence. The
+    # first version did the latter and produced "Run #1 (terraform apply) is still
+    # queued of a running sequence on this project" -- which the operator read
+    # before anything else about the refusal.
+    if act.get("group_id"):
+        lead = (f"Run #{act['id']} ({what}) is a {act['status']} step of a sequence that is "
+                f"still in flight on this project.")
+        how = ("wait for the sequence to finish, or stop it under Runs — stopping any of its "
+               "steps stops them all")
+    else:
+        lead = f"Run #{act['id']} ({what}) is still {act['status']} on this project."
+        how = "wait for it, or stop it under Runs, then start this"
     raise HTTPException(
         status_code=409,
-        detail=(f"Run #{act['id']} ({what}) is still {act['status']}{seq} on this project. "
-                f"SLEP runs one at a time per project: wait for it, or stop it under Runs, "
-                f"then start this. Two Terraform runs on one project share a single state "
-                f"file, so an apply and a destroy at once can leave it describing VMs that "
-                f"do not exist."))
+        detail=(f"{lead} SLEP runs one at a time per project: {how}. "
+                f"Two Terraform runs on one project share a single state file, so an apply "
+                f"and a destroy at once can leave it describing VMs that do not exist."))
 
 
 def _dispatch_pipeline(project, steps, actor, stop_on_failure=True):
