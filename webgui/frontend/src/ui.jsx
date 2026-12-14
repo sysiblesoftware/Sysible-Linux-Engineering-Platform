@@ -17,6 +17,52 @@ export function Modal({ title, onClose, children, wide }) {
   )
 }
 
+// A secret -- or a REFERENCE to one, which is not the same thing.
+//
+// Reported as: "there's no way to save the sudo password and if I use
+// secrets.sudo it **** stars it out so I can't see what I'm typing".
+//
+// Masking `secrets.sudo` was never protecting anything. It is the NAME of a
+// secret, not the secret: the whole point of typing it instead of the password
+// is that it is safe to have on screen, and it is the one thing you must be able
+// to read to check you typed it right. Masking a pointer costs the operator
+// their only way to verify it and protects nobody.
+//
+// So a reference shows in clear by default and a literal password does not --
+// with a toggle either way, because the person typing a real password is also
+// the person who needs to find out whether caps lock is on.
+export const SECRET_REF = /^(secrets|vault)\./i
+
+export function isSecretRef(v) {
+  return SECRET_REF.test(String(v || '').trim())
+}
+
+export function SecretInput({ value, onChange, placeholder, autoFocus, ...rest }) {
+  // null means "follow the default for what this looks like"; true/false is the
+  // operator having said otherwise, which must stick even as they keep typing.
+  const [override, setOverride] = useState(null)
+  const visible = override === null ? isSecretRef(value) : override
+  return (
+    <span className="row" style={{ gap: 6, flex: 1 }}>
+      <input
+        type={visible ? 'text' : 'password'}
+        value={value}
+        autoComplete="new-password"
+        spellCheck={false}
+        autoFocus={autoFocus}
+        placeholder={placeholder}
+        onChange={onChange}
+        style={{ flex: 1 }}
+        {...rest}
+      />
+      <button type="button" className="ghost sm" style={{ whiteSpace: 'nowrap' }}
+        title={visible ? 'Hide this value' : 'Show this value'}
+        aria-label={visible ? 'Hide this value' : 'Show this value'}
+        onClick={() => setOverride(!visible)}>{visible ? 'Hide' : 'Show'}</button>
+    </span>
+  )
+}
+
 export function useErr() {
   const [err, setErr] = useState('')
   const wrap = async (fn) => { setErr(''); try { await fn() } catch (e) { setErr(e.message) } }

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
-import { Field, Modal, useErr } from '../ui.jsx'
+import { Field, Modal, useErr, SecretInput } from '../ui.jsx'
 
 // "Connect to Controller" — register a Sysible Controller once (validated + key
 // stored server-side), then import its fleet into any inventory with one click.
@@ -96,7 +96,7 @@ function ConnectModal({ onClose, onDone }) {
           {mfa && <Field label="Authentication code (MFA)"><input value={totp} autoFocus onChange={(e) => setTotp(e.target.value)} placeholder="6-digit code" /></Field>}
         </>
       ) : (
-        <Field label="Backend API key"><input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder="host: /opt/sysible/api_key.txt · docker: /opt/sysible/secrets/api_key.txt" /></Field>
+        <Field label="Backend API key"><SecretInput value={key} onChange={(e) => setKey(e.target.value)} placeholder="host: /opt/sysible/api_key.txt · docker: /opt/sysible/secrets/api_key.txt" /></Field>
       )}
       {node}
       <button className="primary" disabled={busy} onClick={connect}>{busy ? 'Connecting…' : 'Connect'}</button>

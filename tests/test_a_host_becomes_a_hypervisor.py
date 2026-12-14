@@ -367,8 +367,12 @@ def test_the_shared_ssh_validator_is_used_everywhere_not_copied():
         body = src[src.index("def " + fn):]
         body = body[:body.index("\n@app.") if "\n@app." in body else 3000]
         assert "_hypervisor_ssh_target(" in body, "%s validates its own SSH target" % fn
-    # and the guard itself exists exactly once
-    assert src.count("may use a Vault variable as the") == 1
+    # and the guard itself exists exactly once. The wording moved from "Vault
+    # variable" to "stored secret" when the gate stopped keying off the SPELLING
+    # of the reference: it used to recognise `vault.NAME` only, so `secrets.NAME`
+    # -- what the field's own placeholder tells the operator to type -- and a bare
+    # secret name both skipped the 403 and the audit line while still decrypting.
+    assert src.count("may use a stored secret as the") == 1
 
 
 # ------------------------------------------- the cause it actually turned out to be

@@ -350,13 +350,18 @@ def test_test_hypervisor_without_virsh_is_graceful(client, monkeypatch):
 def test_scaffold_configure(client):
     pid = client.post("/infra", json={"name": "fleet-a", "provider": "libvirt",
                                      "options": {"count": 1, "base_image": "x"}}).json()["project_id"]
-    # Configure → an Ansible playbook lands in the project.
-    d = client.post(f"/infra/{pid}/scaffold", json={"stage": "configure"}).json()
-    assert d["path"] == "configure.yml" and d["created"] is True
+    # A NEW infra project ALREADY has configure.yml: it is written at create
+    # time so "built VMs" and "a playbook that configures them" arrive
+    # together, and so the bootstrap is imported without anyone wiring it up.
+    # This used to assert created is True, back when the file appeared only
+    # once the operator pressed Configure.
     txt = client.get(f"/projects/{pid}/file?path=configure.yml").json()["content"]
     assert "hosts: all" in txt and "ansible.builtin" in txt
-    # Idempotent — second call doesn't clobber.
-    assert client.post(f"/infra/{pid}/scaffold", json={"stage": "configure"}).json()["created"] is False
+    assert "import_playbook: bootstrap-python.yml" in txt
+    # Configure → still answers with the path to open, and does not clobber.
+    d = client.post(f"/infra/{pid}/scaffold", json={"stage": "configure"}).json()
+    assert d["path"] == "configure.yml" and d["created"] is False
+    assert client.get(f"/projects/{pid}/file?path=configure.yml").json()["content"] == txt
     # "maintain" was a Salt .sls scaffold and is GONE — keeping hosts in a
     # declared state is Sysible Baseline's job now. It must 400 like any other
     # unknown stage rather than half-work: scaffolding a file for an engine
@@ -1333,18 +1338,34 @@ def test_orphan_cloudinit_iso_parse(tmp_path):
     assert "realdisk.qcow2" not in got
 
 
-def test_libvirt_default_hostname_sysible():
-    """VMs SLEP builds default to hostname 'sysible', set per-VM via the cloud-init
-    meta-data local-hostname (the shared user_data can't differ per VM). A single VM
-    gets the bare name; several get it suffixed so they stay unique."""
+def test_libvirt_hostname_matches_the_name_slep_gives_the_vm():
+    """A VM answers to the name SLEP knows it by, set per-VM via the cloud-init
+    meta-data local-hostname (the shared user_data can't differ per VM).
+
+    THIS TEST USED TO REQUIRE THE OPPOSITE, in both halves, and both were the
+    bug written down as a requirement:
+
+      * `default = "sysible"` — a CONSTANT, while every other name a VM has
+        comes from name_prefix. Every single-VM project on the installation
+        therefore built a machine called "sysible", and they collided in the
+        Controller's host list the moment more than one was enrolled.
+      * `var.vm_count > 1 ? "${var.hostname}-${n}" : var.hostname` — a single VM
+        got the BARE name while sysible_hosts called it "<name_prefix>-1". At
+        count=1 no value of the Hostname field could make the two agree.
+
+    Reported as "the enrollment worked but the hostname isn't there": a machine
+    built as app-1 appeared in the Controller as "sysible", beside another
+    "sysible" from a different project. See
+    test_a_vm_answers_to_the_name_slep_gave_it.py.
+    """
     files = infra.generate("libvirt", {"count": 1, "base_image": "x"})
     main = files["main.tf"]
-    # hostname is a parameter, default sysible, overridable.
+    # hostname is a parameter, defaulting to the name prefix, overridable.
     assert 'variable "hostname"' in files["variables.tf"]
-    assert 'default = "sysible"' in files["variables.tf"]
-    # per-VM meta-data drives the hostname (bare for one, suffixed for many)
+    assert 'default = "app"' in files["variables.tf"]
+    # per-VM meta-data drives the hostname, numbered for one VM as for many
     assert "meta_data" in main and "local-hostname:" in main
-    assert 'var.vm_count > 1 ? "${var.hostname}-${count.index + 1}" : var.hostname' in main
+    assert "local-hostname: ${var.hostname}-${count.index + 1}" in main
     # instance-id is per-VM too (also stops cloud-init treating a clone as configured)
     assert "instance-id: ${var.name_prefix}-${count.index + 1}" in main
     # the meta_data stays a single HCL line (literal \n escapes, not real newlines)
@@ -1358,10 +1379,18 @@ def test_libvirt_default_hostname_sysible():
 
 
 def test_libvirt_hostname_option_in_schema(client):
-    """The wizard exposes a Hostname field for libvirt (default sysible)."""
+    """The wizard exposes a Hostname field for libvirt, empty by default.
+
+    Empty rather than "sysible": the field OVERRIDES the name the VM would
+    otherwise take from the name prefix, and a prefilled constant meant every
+    operator who left it alone built a machine with the same name as everyone
+    else's.
+    """
     opts = client.get("/infra/providers").json()["providers"]["libvirt"]["options"]
     ho = next((o for o in opts if o["key"] == "hostname"), None)
-    assert ho and ho["default"] == "sysible"
+    assert ho and ho["default"] == ""
+    assert "name prefix" in ho["help"], (
+        "the field no longer says what an empty value does")
 
 
 def test_orphan_domain_parse_and_delete(tmp_path, monkeypatch):
@@ -1496,6 +1525,84 @@ def test_deep_destroy_sweeps_only_project_prefix(client, monkeypatch):
     assert set(vol_seen) == {"app-base.qcow2", "app-1.qcow2", "app-1-ci.iso"}
     assert "other-1" not in dom_seen and not any("other" in v for v in vol_seen)
     assert n == 1 + 3
+
+
+def _dd_project(client, slug):
+    """A project whose variables.tf names the prefix and pool the sweep reads."""
+    import backend.db as db
+    pid = client.post("/projects", json={"name": slug, "slug": slug}).json()["id"]
+    (db.project_dir(pid) / "variables.tf").write_text(
+        'variable "name_prefix" {\n  type = string\n  default = "app"\n}\n'
+        'variable "pool" {\n  type = string\n  default = "default"\n}\n')
+    return pid
+
+
+def test_a_virsh_listing_that_failed_is_not_an_empty_hypervisor(client, monkeypatch):
+    """virsh refusing produces no names -- which is exactly what "nothing left to
+    sweep" produces.
+
+    The sweep read r.stdout without ever looking at r.returncode, so a bad URI, a
+    socket it has no permission on, or a libvirtd that is down removed nothing, said
+    nothing, and returned 0 -- while the docstring promises a clean slate. The next
+    apply then walks into the "domain already exists" collision this sweep exists to
+    prevent, with nothing in the log to explain it."""
+    from backend.runners import terraform_runner as tr
+    import shutil
+    import types
+    pid = _dd_project(client, "ddfail")
+    monkeypatch.setattr(shutil, "which", lambda b: "/usr/bin/virsh")
+    monkeypatch.setattr(tr, "_libvirt_uri_for", lambda p: "qemu:///system")
+
+    def refusing(cmd, *a, **k):
+        return types.SimpleNamespace(
+            returncode=1, stdout="",
+            stderr="error: failed to connect to the hypervisor")
+    monkeypatch.setattr(tr.subprocess, "run", refusing)
+    deleted = []
+    monkeypatch.setattr(tr, "_delete_libvirt_domains", lambda p, n, e: deleted.extend(n) or True)
+    monkeypatch.setattr(tr, "_delete_libvirt_volumes", lambda p, n, e: deleted.extend(n) or True)
+
+    lines = []
+    n = tr._deep_destroy_libvirt(pid, lines.append)
+    assert n == 0
+    assert deleted == [], "nothing can be removed from a listing that never arrived"
+    said = "\n".join(lines)
+    assert "NOT swept" in said, said
+    assert "virsh list" in said and "virsh vol-list" in said, said
+    assert "may collide" in said, said
+    assert "failed to connect to the hypervisor" in said, said
+
+
+def test_half_an_answer_still_sweeps_the_half_it_got(client, monkeypatch):
+    """A readable domain list is worth acting on even when the volume list fails:
+    the domains are swept, and only the half that failed is reported."""
+    from backend.runners import terraform_runner as tr
+    import shutil
+    import types
+    pid = _dd_project(client, "ddhalf")
+    monkeypatch.setattr(shutil, "which", lambda b: "/usr/bin/virsh")
+    monkeypatch.setattr(tr, "_libvirt_uri_for", lambda p: "qemu:///system")
+
+    def half(cmd, *a, **k):
+        if any("vol-list" in str(x) for x in cmd):
+            return types.SimpleNamespace(returncode=1, stdout="",
+                                         stderr="error: pool 'default' not found")
+        return types.SimpleNamespace(returncode=0, stdout="app-1\nother-1\n", stderr="")
+    monkeypatch.setattr(tr.subprocess, "run", half)
+    dom_seen, vol_seen = [], []
+    monkeypatch.setattr(tr, "_delete_libvirt_domains", lambda p, n, e: dom_seen.extend(n) or True)
+    monkeypatch.setattr(tr, "_delete_libvirt_volumes", lambda p, n, e: vol_seen.extend(n) or True)
+
+    lines = []
+    n = tr._deep_destroy_libvirt(pid, lines.append)
+    assert dom_seen == ["app-1"], dom_seen
+    assert vol_seen == [], vol_seen
+    assert n == 1
+    said = "\n".join(lines)
+    assert "virsh vol-list" in said and "NOT swept" in said, said
+    assert "pool 'default' not found" in said, said
+    # The half that worked is NOT reported as a failure.
+    assert "virsh list" not in said, said
 
 
 def test_tf_var_default_reads_variables_tf(client):
@@ -1875,6 +1982,13 @@ def test_enroll_with_removed_controller_clears_and_reprompts(client, monkeypatch
     import backend.db as db
     monkeypatch.setattr(ci.requests, "get", lambda url, **k: Resp(200, {"agents": []}))
     monkeypatch.setattr(ci, "get_controller_key", lambda url, key, **kw: "ssh-ed25519 CTRL")
+    # The `client` fixture is session-scoped, so Controllers other tests created
+    # are still here. This test is about what happens when the saved one is gone
+    # and NOTHING is left, so start from nothing -- otherwise the answer depends
+    # on which tests ran first, which is how it passed alone and failed in the
+    # file.
+    for _c in db.list_controllers():
+        client.delete(f"/controllers/{_c['id']}")
     cid = client.post("/controllers", json={"name": "Old", "base_url": "http://c:9000", "api_key": "K"}).json()["controller"]["id"]
     pid = client.post("/infra", json={"name": "rc", "provider": "aws",
                                      "options": {"count": 1, "name_prefix": "web", "ssh_user": "ubuntu"},
@@ -1884,8 +1998,18 @@ def test_enroll_with_removed_controller_clears_and_reprompts(client, monkeypatch
     assert db.get_infra(pid)["controller_id"] == cid          # still dangling
 
     # Enroll with no override → clear message + the dangling ref is cleared.
+    #
+    # The message used to be "pick a Controller" in every case. It now depends
+    # on what is actually there, because those are different problems with
+    # different answers: NONE connected means connect one, and SEVERAL means
+    # choose. "Pick one" when there is nothing to pick sends an operator looking
+    # for a dropdown that has no entries. (A single connected Controller is no
+    # longer a question at all -- see
+    # test_a_readded_controller_is_found_again.py.)
     r = client.post(f"/infra/{pid}/enroll", json={"method": "ssh"})
-    assert r.status_code == 400 and "pick a controller" in r.json()["detail"].lower()
+    detail = r.json()["detail"]
+    assert r.status_code == 400
+    assert "No Controller is connected" in detail, detail
     assert db.get_infra(pid)["controller_id"] in (None, 0)     # cleared
 
     # Connect a NEW Controller and enroll into it explicitly (the picker's action).

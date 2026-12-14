@@ -101,7 +101,13 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS credentials (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
-                kind TEXT NOT NULL DEFAULT 'ssh',   -- ssh | ssh_password | cloud | vault
+                -- ssh: private key. ssh_password: password (also used for become).
+                -- cloud: KEY=VALUE lines merged into a Terraform run's environment.
+                -- There is NO 'vault' kind: it was listed here for years, is never
+                -- written, offered or read, and naming it here invites the exact
+                -- mix-up that cost a run -- a credential is not a Variable Vault
+                -- secret, and only the vault is readable as {{ vault.<name> }}.
+                kind TEXT NOT NULL DEFAULT 'ssh',   -- ssh | ssh_password | cloud
                 username TEXT DEFAULT '',
                 secret TEXT DEFAULT '',             -- private key / password / token (server-side only)
                 become_secret TEXT DEFAULT '',      -- sudo/become password, ENCRYPTED at rest
@@ -131,6 +137,12 @@ def init_db() -> None:
                 uri TEXT NOT NULL,
                 network TEXT NOT NULL DEFAULT 'default',
                 pool TEXT NOT NULL DEFAULT 'default',
+                -- A REFERENCE to the Secrets entry holding this host's sudo
+                -- password ("secrets.NAME"), never a password. Reported as
+                -- "there's no way to save the sudo password": the answer is to
+                -- stop retyping, not to start a store of SSH passwords, which
+                -- this file's header explains at length.
+                sudo_secret TEXT NOT NULL DEFAULT '',
                 org_id INTEGER,
                 created INTEGER NOT NULL
             );
@@ -154,6 +166,22 @@ def init_db() -> None:
                 variables TEXT DEFAULT '{}',        -- JSON of host vars
                 source TEXT NOT NULL DEFAULT 'manual',
                 created INTEGER NOT NULL,
+                FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
+            );
+
+            -- Ansible variables for a whole GROUP, rendered as [<group>:vars].
+            -- Host variables already existed (hosts.variables) and the renderer
+            -- has always written them; what was missing was the group level, so
+            -- a setting true of eight SUSE VMs had to be repeated eight times --
+            -- or, in practice, could not be set at all, because nothing in the
+            -- UI reached either level.
+            CREATE TABLE IF NOT EXISTS group_vars (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                inventory_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                variables TEXT NOT NULL DEFAULT '{}',   -- JSON
+                created INTEGER NOT NULL,
+                UNIQUE(inventory_id, group_name),
                 FOREIGN KEY (inventory_id) REFERENCES inventories(id) ON DELETE CASCADE
             );
 
@@ -364,6 +392,12 @@ def init_db() -> None:
         # Environment (dev / staging / prod / …) groups inventories in the list.
         if "environment" not in inv_cols:
             c.execute("ALTER TABLE inventories ADD COLUMN environment TEXT DEFAULT ''")
+        # CREATE TABLE IF NOT EXISTS does nothing to a table that already
+        # exists, so the column above reaches fresh installs ONLY. Without this
+        # every upgraded store would fail its next hypervisor write.
+        hv_cols = [r["name"] for r in c.execute("PRAGMA table_info(hypervisors)")]
+        if "sudo_secret" not in hv_cols:
+            c.execute("ALTER TABLE hypervisors ADD COLUMN sudo_secret TEXT NOT NULL DEFAULT ''")
         cred_cols = [r["name"] for r in c.execute("PRAGMA table_info(credentials)")]
         if "become_secret" not in cred_cols:
             c.execute("ALTER TABLE credentials ADD COLUMN become_secret TEXT DEFAULT ''")
@@ -1316,20 +1350,22 @@ def get_hypervisor(hid: int):
 
 
 def create_hypervisor(name, uri, host="", username="root", port=22,
-                      network="default", pool="default", org_id=None):
+                      network="default", pool="default", org_id=None,
+                      sudo_secret=""):
     with _connect() as c:
         cur = c.execute(
-            "INSERT INTO hypervisors(name,host,username,port,uri,network,pool,org_id,created) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO hypervisors(name,host,username,port,uri,network,pool,sudo_secret,org_id,created) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
             (name, host or "", username or "root", int(port or 22), uri,
-             network or "default", pool or "default", org_id, _now()))
+             network or "default", pool or "default", sudo_secret or "", org_id, _now()))
         return cur.lastrowid
 
 
 def update_hypervisor(hid: int, **fields):
     """Set only the columns given. Unknown keys are ignored rather than
     interpolated: these names reach SQL."""
-    allowed = ("name", "host", "username", "port", "uri", "network", "pool", "org_id")
+    allowed = ("name", "host", "username", "port", "uri", "network", "pool",
+               "sudo_secret", "org_id")
     sets, params = [], []
     for k in allowed:
         if k in fields:
@@ -1546,6 +1582,72 @@ def add_host(inventory_id, name, address, groups="", variables=None, source="man
         return cur.lastrowid
 
 
+def set_host_groups(host_id, groups: str):
+    """Change which Ansible groups a host belongs to (comma-separated).
+
+    There was no way to change a host at all once it existed -- add and delete
+    only -- so a host's groups were whatever they were at creation. For VMs the
+    platform builds that is a single environment tag, which is how
+    "[suse] etc" became impossible to express in a SLEP inventory.
+    """
+    with _connect() as c:
+        c.execute("UPDATE hosts SET groups=? WHERE id=?", (groups or "", host_id))
+
+
+def set_host_variables(host_id, variables: dict):
+    """Replace a host's Ansible variables.
+
+    The column, and the renderer that writes these onto the host's inventory
+    line, both predate this -- but the only way to fill them in was to create the
+    host through the API with them already attached, or to let a
+    Build-infrastructure spec do it. So SLEP's own advice for an old interpreter,
+
+        set this host variable on the host in its inventory:
+            ansible_python_interpreter=/usr/bin/python3.11
+        SLEP writes host variables straight into the inventory
+
+    named a step the product did not offer. Reported as "ansible interpreters
+    can't be put into single ansible playbook runs on slep", which is exactly
+    right: the Build-infrastructure field only reaches VMs that SLEP builds, and
+    a plain playbook run against a registered inventory had nowhere to put it.
+    """
+    with _connect() as c:
+        c.execute("UPDATE hosts SET variables=? WHERE id=?",
+                  (json.dumps(variables or {}), host_id))
+
+
+def get_group_vars(inventory_id) -> dict:
+    """{group name: {var: value}} for an inventory. Rendered as [<group>:vars]."""
+    with _connect() as c:
+        rows = c.execute(
+            "SELECT group_name, variables FROM group_vars WHERE inventory_id=?"
+            " ORDER BY group_name", (inventory_id,)).fetchall()
+    out = {}
+    for r in rows:
+        try:
+            v = json.loads(r["variables"] or "{}")
+        except Exception:
+            v = {}
+        if isinstance(v, dict) and v:
+            out[r["group_name"]] = v
+    return out
+
+
+def set_group_vars(inventory_id, group_name: str, variables: dict):
+    """Set (or, with an empty dict, clear) one group's variables."""
+    if not variables:
+        with _connect() as c:
+            c.execute("DELETE FROM group_vars WHERE inventory_id=? AND group_name=?",
+                      (inventory_id, group_name))
+        return
+    with _connect() as c:
+        c.execute(
+            "INSERT INTO group_vars(inventory_id,group_name,variables,created)"
+            " VALUES(?,?,?,?)"
+            " ON CONFLICT(inventory_id,group_name) DO UPDATE SET variables=excluded.variables",
+            (inventory_id, group_name, json.dumps(variables), _now()))
+
+
 def upsert_host(inventory_id, name, address, groups="", variables=None, source="controller"):
     """Insert or update a host by (inventory_id, name) — used by the Controller
     import so re-importing refreshes addresses/groups instead of duplicating."""
@@ -1573,6 +1675,46 @@ def get_host(hid: int):
     with _connect() as c:
         r = c.execute("SELECT * FROM hosts WHERE id=?", (hid,)).fetchone()
         return dict(r) if r else None
+
+
+def infra_projects_for_inventory(inventory_id) -> list:
+    """Which infrastructure projects write their VMs into this inventory.
+
+    More than one means it is shared, and no single project's terraform output
+    describes everything in it — so nothing may be pruned from it on that
+    project's say-so.
+    """
+    if not inventory_id:
+        return []
+    with _connect() as c:
+        rows = c.execute("SELECT project_id FROM infra WHERE inventory_id=?",
+                         (inventory_id,)).fetchall()
+    return [r["project_id"] for r in rows]
+
+
+def prune_infra_hosts(inventory_id, keep_names) -> list:
+    """Drop terraform-built hosts this inventory still lists but terraform no
+    longer reports. Returns the names removed.
+
+    `source='infra'` ONLY: a host somebody typed in by hand is theirs, and no
+    amount of terraform output is evidence about it. An empty keep set means
+    everything terraform built here is gone — what a destroy leaves behind.
+    """
+    keep = [n for n in (keep_names or []) if n]
+    with _connect() as c:
+        if keep:
+            q = ("SELECT name FROM hosts WHERE inventory_id=? AND source='infra' "
+                 "AND name NOT IN (%s)" % ",".join("?" * len(keep)))
+            args = (inventory_id, *keep)
+        else:
+            q, args = ("SELECT name FROM hosts WHERE inventory_id=? AND source='infra'",
+                       (inventory_id,))
+        doomed = [r["name"] for r in c.execute(q, args).fetchall()]
+        if doomed:
+            c.execute("DELETE FROM hosts WHERE inventory_id=? AND source='infra' "
+                      "AND name IN (%s)" % ",".join("?" * len(doomed)),
+                      (inventory_id, *doomed))
+    return sorted(doomed)
 
 
 def delete_host(hid: int):

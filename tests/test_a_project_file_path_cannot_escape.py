@@ -92,7 +92,33 @@ def test_an_ordinary_path_still_resolves(project):
     broken IDE."""
     assert m._safe_path(7, "main.tf") == project / "main.tf"
     assert m._safe_path(7, "a/b/c.txt") == project / "a" / "b" / "c.txt"
-    assert m._safe_path(7, "") == project
+
+
+def test_the_empty_path_is_refused_rather_than_resolving_to_the_project(project):
+    """This assertion used to read `_safe_path(7, "") == project`, and it was
+    wrong -- it pinned the defect.
+
+    Returning the project root for an empty path was not harmless. delete_path
+    resolved it, saw a directory, and called shutil.rmtree:
+
+        DELETE /projects/7/file?path=    ->  200 {"status": "deleted"}
+
+    and the project's whole working tree was gone, .git and its history with it,
+    while the API reported success. db.project_dir() recreates the empty
+    directory on the next request, so the project still looked like it existed.
+    `path=.` and `path=a/..` did the same.
+
+    No route has a legitimate reason to address the root -- the six of them
+    read, write, create, rename and delete something INSIDE it -- so it is
+    refused at the chokepoint. See
+    tests/test_a_file_route_cannot_delete_the_project.py for the route-level
+    cases.
+    """
+    for rel in ("", ".", "./", "a/..", "/"):
+        with pytest.raises(HTTPException) as ei:
+            m._safe_path(7, rel)
+        assert ei.value.status_code == 400, rel
+        assert "project directory itself" in ei.value.detail, rel
 
 
 def test_the_lstrip_is_load_bearing(project):

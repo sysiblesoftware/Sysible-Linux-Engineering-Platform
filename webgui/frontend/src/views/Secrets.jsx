@@ -3,7 +3,7 @@ import { api } from '../api.js'
 import { Field, Modal, useErr } from '../ui.jsx'
 
 // The secrets vault: encrypted at rest, referenced from playbooks as
-// {{ vault.NAME }}. Values are never returned to the browser once saved.
+// {{ secrets.NAME }}. Values are never returned to the browser once saved.
 export default function Vault() {
   const [secrets, setSecrets] = useState([])
   const [open, setOpen] = useState(false)
@@ -12,23 +12,23 @@ export default function Vault() {
 
   return (
     <>
-      <h2>Variable Vault</h2>
+      <h2>Secrets</h2>
       <div className="muted" style={{ marginBottom: 10 }}>
-        Named secret <b>values</b> your playbooks/states reference as <span className="mono">{'{{ vault.NAME }}'}</span> —
+        Named <b>values</b> your playbooks and states read as <span className="mono">{'{{ secrets.NAME }}'}</span> —
         encrypted at rest, injected into runs, never shown again after you save them. (For login accounts SLEP
         connects with, use <b>Credentials</b>.)
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         <button className="primary" onClick={() => setOpen(true)}>+ Add secret</button>
       </div>
-      {secrets.length === 0 ? <div className="muted">No secrets yet. Add one, then reference it in a playbook as <span className="mono">{'{{ vault.NAME }}'}</span>.</div> : (
+      {secrets.length === 0 ? <div className="muted">No secrets yet. Add one, then reference it in a playbook as <span className="mono">{'{{ secrets.NAME }}'}</span>.</div> : (
         <table>
           <thead><tr><th>Name</th><th>Reference</th><th>Added</th><th></th></tr></thead>
           <tbody>
             {secrets.map((s) => (
               <tr key={s.id}>
                 <td>{s.name}</td>
-                <td className="mono muted">{'{{ vault.' + s.name + ' }}'}</td>
+                <td className="mono muted">{'{{ secrets.' + s.name + ' }}'}</td>
                 <td className="muted">{s.created ? new Date(s.created * 1000).toLocaleString() : ''}</td>
                 <td><button className="danger ghost sm" onClick={async () => { if (confirm('Delete secret ' + s.name + '?')) { await api('vault/' + s.id, { method: 'DELETE' }); load() } }}>Delete</button></td>
               </tr>
@@ -43,14 +43,14 @@ export default function Vault() {
 
 // A SECRET NAME IS A VARIABLE NAME, and the form used to let you type one that
 // could never work. Asked directly: "does this name have to be underscored if
-// it's two or more words". It does -- `{{ vault.sudo password }}` is not an
-// expression, it is `vault.sudo` followed by a stray word -- and every resolver
+// it's two or more words". It does -- `{{ secrets.sudo password }}` is not an
+// expression, it is `secrets.sudo` followed by a stray word -- and every resolver
 // in the backend matches [A-Za-z0-9_.-]+, so a space cannot be referenced from
 // anywhere.
 //
 // The backend already refuses it (^[A-Za-z_][A-Za-z0-9_]*$). What it could not do
 // is stop the form ENDORSING the mistake first: the preview rendered
-// "{{ vault.sudo password }}" in the same confident mono as a valid one, and the
+// "{{ secrets.sudo password }}" in the same confident mono as a valid one, and the
 // only correction arrived as a 400 after pressing Save. So the rule is stated
 // where the name is typed, the preview says when it cannot be used, and Save is
 // held until it can.
@@ -78,7 +78,7 @@ function AddSecret({ onClose, onDone }) {
       </div>
       <Field label="Value"><textarea rows={4} value={value} onChange={(e) => setValue(e.target.value)} placeholder="the secret value" /></Field>
       {ok ? (
-        <div className="muted">Referenced in playbooks as <span className="mono">{'{{ vault.' + name + ' }}'}</span>. Encrypted at rest; you won’t see it again.</div>
+        <div className="muted">Referenced in playbooks as <span className="mono">{'{{ secrets.' + name + ' }}'}</span>. Encrypted at rest; you won’t see it again.</div>
       ) : name.trim() ? (
         <div style={{ color: 'var(--danger)', fontSize: 12.5 }}>
           <span className="mono">{name}</span> cannot be referenced from a playbook.
@@ -90,7 +90,7 @@ function AddSecret({ onClose, onDone }) {
           )}
         </div>
       ) : (
-        <div className="muted">Referenced in playbooks as <span className="mono">{'{{ vault.NAME }}'}</span>. Encrypted at rest; you won’t see it again.</div>
+        <div className="muted">Referenced in playbooks as <span className="mono">{'{{ secrets.NAME }}'}</span>. Encrypted at rest; you won’t see it again.</div>
       )}
       {node}
       <button className="primary" disabled={!ok || !value}

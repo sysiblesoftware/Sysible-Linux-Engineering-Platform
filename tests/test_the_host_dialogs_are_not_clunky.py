@@ -80,8 +80,26 @@ def test_every_action_carries_its_own_description():
 
 
 def test_the_actions_that_change_the_host_say_so():
-    assert VIEW.count("CHANGES THIS HOST") >= 2, (
-        "a destructive action reads identically to a read-only check")
+    """SAID ONCE, OVER THE GROUP, instead of in every description.
+
+    This counted the phrase "CHANGES THIS HOST" inside the per-action text,
+    which is where the warning used to live. The actions are now split under two
+    headings -- "Checks — these change nothing" and "Changes this host" -- so
+    every card repeated what the heading above it had just said: four "Changes
+    nothing." and two "CHANGES THIS HOST." in a screen whose complaint was that
+    it looked bloated.
+
+    The requirement is unchanged and is what is checked: a destructive action
+    must not read like a read-only check. It is the grouping that carries it."""
+    assert "Changes this host" in VIEW, \
+        "there is no heading telling the operator which actions change the host"
+    assert "change nothing" in VIEW, \
+        "there is no heading marking the read-only checks as read-only"
+    # ...and the split has to be driven by the data, not by hand-sorted markup,
+    # or a new action lands in whichever group it was typed into.
+    assert "a.writes === writes" in VIEW, (
+        "the two groups are not built from each action's own `writes` flag, so "
+        "a new action can be filed under the wrong heading")
 
 
 def test_the_list_includes_testing_and_preparing():
@@ -190,13 +208,24 @@ def test_the_action_list_is_not_squeezed_by_the_modal():
     # occurrences in the raw text passed with the property removed from the list and
     # only the explanation left behind. Caught by reverting the fix to check the
     # test could see it -- the fourth check today to match prose instead of code.
-    manage = CODE[CODE.index("function ManageHypervisor"):]
-    assert "overflow: 'hidden', flexShrink: 0 }}>" in manage, (
-        "the action list can be shrunk by the modal again, which hides its last "
-        "rows with no scrollbar anywhere")
-    # The log pane sets its own maxHeight and would be squeezed below it too.
-    assert "overflowY: 'auto', fontSize: 11.5, flexShrink: 0," in manage, (
-        "the log pane is not protected, so it shrinks below its own maxHeight")
+    manage = CODE[CODE.index("function HypervisorActions"):]
+    # THE CAUSE IS GONE, so the guard moved to the cause.
+    #
+    # The list was sliced through the middle of a row with no scrollbar because
+    # it was a flex child of `card modal col` against max-height:88vh, and the
+    # overflow:hidden that rounds the modal's corners hid the remainder.
+    # flexShrink: 0 was the fix FOR THAT CONTAINER.
+    #
+    # The actions are not in a modal any more -- they are on the host's own card,
+    # in a page that scrolls ("it's not intuitive for the user to click manage to
+    # see those options"), so nothing caps their height and nothing can clip
+    # them. Putting them back inside a Modal would bring the whole fault back,
+    # flexShrink or not, so that is what is pinned.
+    assert "<Modal" not in manage, (
+        "the host actions are inside a Modal again. That is what sliced the list "
+        "through the middle of a row with no scrollbar -- a tall list as a flex "
+        "child of a max-height:88vh container, clipped by the overflow:hidden "
+        "that rounds its corners")
 
 
 def test_the_key_install_control_exists_for_a_saved_host():

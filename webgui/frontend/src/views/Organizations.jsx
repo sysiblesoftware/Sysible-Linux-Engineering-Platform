@@ -1,11 +1,18 @@
 import React, { useEffect, useState } from 'react'
-import { api, isSuperuser } from '../api.js'
+import { api, isSuperuser, slopDecidesOrgs } from '../api.js'
 import { Field, Modal, useErr } from '../ui.jsx'
 
 // Organizations — the AAP-style tenant that owns projects, inventories,
 // credentials and controllers. System admins (global superusers) can create and
-// delete orgs; an org's own admins manage its members and teams. A user's role
-// in an org is the highest of their direct grant and any team they belong to.
+// delete orgs; an org's own admins manage its members and teams.
+//
+// WHERE A ROLE COMES FROM depends on who is deciding. Behind the SLOP gateway
+// (/me says tenancy: 'slop') membership is SLOP's: the IdP's org-scoped grants,
+// stamped on the request, and the members and teams below are not consulted at
+// all. Standalone ('local'), the members and teams below ARE the answer. The
+// copy has to say which, because an administrator who adds someone to a team
+// under SLOP would otherwise watch the grant do nothing and have no way to know
+// why.
 const ROLES = ['viewer', 'operator', 'admin']
 
 export default function Organizations() {
@@ -14,6 +21,7 @@ export default function Organizations() {
   const [newOpen, setNewOpen] = useState(false)
   const { wrap, node } = useErr()
   const sysadmin = isSuperuser()
+  const slopOrgs = slopDecidesOrgs()
 
   const load = () => api('organizations').then((d) => setOrgs(d.organizations || []))
   useEffect(() => { load() }, [])
@@ -38,8 +46,16 @@ export default function Organizations() {
       </div>
       <div className="muted" style={{ marginBottom: 10 }}>
         An organization owns its projects, inventories, credentials and controllers. Members get a role
-        in the org (admin / operator / viewer); teams grant a role to everyone in them.
+        in the org (admin / operator / viewer){slopOrgs ? '.' : '; teams grant a role to everyone in them.'}
       </div>
+      {slopOrgs && (
+        <div className="muted" style={{ marginBottom: 10, fontSize: 12 }}>
+          Who is in which organization is set in <strong>Sysible Administration</strong>, not here —
+          grant someone a role scoped to an organization there and it applies the moment they reload.
+          The members and teams below are kept as a fallback and are not consulted while
+          Administration is answering.
+        </div>
+      )}
       {node}
       <table>
         <thead><tr><th>Name</th><th>Slug</th><th>Your role</th><th>Members</th><th>Teams</th><th></th></tr></thead>
@@ -88,6 +104,7 @@ function OrgDetail({ org, onClose, onChanged }) {
   const [teamName, setTeamName] = useState('')
   const [teamRole, setTeamRole] = useState('viewer')
   const { wrap, node } = useErr()
+  const slopOrgs = slopDecidesOrgs()
   const canManage = org.role === 'admin'
 
   const load = () => {
@@ -111,9 +128,14 @@ function OrgDetail({ org, onClose, onChanged }) {
       <h3 style={{ marginTop: 0 }}>Members</h3>
       {!canManage && <div className="muted" style={{ marginBottom: 8 }}>You need the admin role in this organization to change membership.</div>}
       <div className="muted" style={{ marginBottom: 8, fontSize: 12 }}>
-        Who holds a role here, and which team grants it. Roles come from teams and
-        nowhere else, so this list is a view — add someone to a team below to give
-        them access. Removing revokes every team in this organization.
+        {slopOrgs
+          ? <>Kept as a fallback. While Sysible Administration is deciding membership, nothing
+              on this panel grants or removes access — do that in Administration, by granting a
+              role scoped to this organization. What is here applies again only if this SLEP is
+              taken out from behind the gateway.</>
+          : <>Who holds a role here, and which team grants it. Roles come from teams and
+              nowhere else, so this list is a view — add someone to a team below to give
+              them access. Removing revokes every team in this organization.</>}
       </div>
       <table>
         <thead><tr><th>User</th><th>Role</th><th>Via</th><th></th></tr></thead>
@@ -181,7 +203,12 @@ function TeamRow({ team, orgRole, users, onChanged }) {
       {open && (
         <tr><td colSpan="4">
           {node}
-          <div className="muted" style={{ marginBottom: 6 }}>Members inherit the “{team.org_role}” role in this org.</div>
+          <div className="muted" style={{ marginBottom: 6 }}>
+            {slopDecidesOrgs()
+              ? <>Would confer the “{team.org_role}” role — not in effect while Sysible
+                  Administration is deciding membership.</>
+              : <>Members inherit the “{team.org_role}” role in this org.</>}
+          </div>
           {mem.map((u) => (
             <span key={u} className="chip" style={{ marginRight: 6 }}>{u}
               {canManage && <button className="chip-x" onClick={() => rmMem(u)}>×</button>}</span>

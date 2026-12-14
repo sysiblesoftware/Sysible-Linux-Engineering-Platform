@@ -129,10 +129,23 @@ def test_the_destructive_action_is_marked_as_such(view):
     writes = re.findall(r"writes: (true|false)", view)
     assert writes.count("true") == 2, writes
     assert writes.count("false") == 4, writes
-    assert "ACTIONS.filter((a) => writable || !a.writes)" in view, (
+    # The filter now also splits the list into "changes nothing" and "changes
+    # this host", so the write gate is one clause of a longer expression. The
+    # gate is what this test is about, not how the list is grouped.
+    assert "writable || !a.writes" in view, (
         "the destructive actions are no longer gated on write access")
-    assert view.count("CHANGES THIS HOST") == writes.count("true"), (
-        "an action that changes the host does not say so in its own description")
+    # SAID ONCE, OVER THE GROUP. This counted "CHANGES THIS HOST" inside the
+    # per-action descriptions. The actions are now rendered under two headings
+    # built from this very flag, so each description repeating it was the screen
+    # saying the same thing twice -- six times over, on a screen whose complaint
+    # was that it looked bloated. What must hold is that the two kinds do not
+    # read alike, and the heading is what makes that true now.
+    assert "Changes this host" in view and "change nothing" in view, (
+        "the actions are no longer split into a group that changes the host and "
+        "a group that does not, so a destructive action reads like a check")
+    assert "a.writes === writes" in view, (
+        "the grouping is not driven by each action's own `writes` flag, so a new "
+        "action can be filed under the wrong heading by hand")
 
 
 def _button(form, label):
@@ -149,9 +162,27 @@ def _button(form, label):
 
 def test_no_password_is_ever_saved(view):
     """A saved hypervisor must not become a store of SSH passwords to hosts an
-    operator chose. The password is used for one call and never persisted."""
+    operator chose: the ROW holds a reference, never a password.
+
+    This used to require the dialog to say "No password is stored". That
+    sentence stopped being true when the field began accepting a typed password
+    and filing it under Secrets -- which is what its operator asked for:
+
+        "This says optional but requires a secret name. Plaintext password
+         should be able to be used"
+
+    A test that pins a sentence which is no longer true is worse than no test,
+    so this pins the property and the honesty of the wording instead. A password
+    IS stored now; it is stored where passwords go, and the hypervisor keeps
+    only its name.
+    """
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
-    assert "password" not in form.lower() or "No password is stored" in form, form[:400]
+    assert "Secrets" in form, \
+        "the dialog never says where a typed password actually goes"
+    assert "No password is kept on the hypervisor itself" in form, \
+        "the dialog does not say what is true of the hypervisor record"
+    assert "No password is stored." not in form, \
+        "the dialog still claims nothing is stored, which is no longer true"
     # The save payload, wherever the save lives. Anchored on the payload itself
     # rather than on the shape of the call after it: the POST/PATCH decision moved
     # from `hv` to `savedId` when a second click stopped re-adding the host.
@@ -249,7 +280,7 @@ def test_a_failed_prepare_cannot_destroy_the_record(view):
 
     Now structural: preparing happens in Manage, which opens only on a saved host
     and never writes a hypervisor record at all."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "api('hypervisors'" not in manage and "method: 'POST', json: body" not in manage, (
         "Manage writes hypervisor records, so a failed action there can damage one")
     assert "catch (e)" in manage, "a failed action is not caught"
@@ -278,7 +309,7 @@ def test_preparing_needs_a_saved_host_and_a_password(view):
     The id half is structural now -- Manage is reachable only from a row in the
     list -- so what is left to check is that it is not offered with no password,
     which cannot install anything."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "hypervisor_id: hv.id" in manage, (
         "the actions do not identify the host they act on")
     assert "needsPw(a) && !pw.trim()" in manage, (
@@ -291,7 +322,7 @@ def test_the_result_of_preparing_is_shown_rather_than_dismissed(view):
     step-by-step provisioner. It must survive the run finishing."""
     assert "keepOpen" in view, (
         "the Add dialog closes as soon as the record is written")
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "liveSteps" in manage and "st.status === 'failed'" in view, (
         "the steps are not rendered")
     assert "'Finished. '" in manage, (
@@ -303,7 +334,7 @@ def test_the_ssh_jobs_are_only_offered_where_they_can_work(view):
     has nothing for them to reach -- the server refuses them with "A host is
     required" and every outcome is that error. The old dialog gated its prepare
     on mode === 'remote'; moving the action to Manage must not drop the guard."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "const local = !hv.host" in manage, (
         "Manage does not know whether this record is the local machine")
     assert "(local && overSsh(a))" in manage, (
@@ -319,7 +350,9 @@ def test_a_viewer_is_told_why_there_is_no_add_button(view):
     so a read-only session was instructed to use a control that was not on the
     page and nothing said why. A role check that fails quietly reads as a missing
     feature."""
-    empty = view[view.index("rows.length === 0"):view.index("<table>")]
+    # The host list is a grid of cards now, not a <table>; the empty state is
+    # still the branch before it.
+    empty = view[view.index("rows.length === 0"):view.index("{rows.map((h) => {")]
     assert "cannot add one" in empty, \
         "the empty state still tells every reader to add one, button or not"
     assert "getRole()" in empty, \
@@ -341,8 +374,17 @@ def test_the_network_and_pool_can_be_chosen_not_just_typed(view):
     form = view[view.index("function HypervisorForm"):view.index("const ACTIONS")]
     assert "infra/hypervisor-networks" in form, \
         "the Add form still never asks the host what it has"
-    assert "<select value={network}" in form and "<select value={pool}" in form, \
-        "the answers are fetched but never offered as a choice"
+    # THE INTENT, not one spelling of it. This matched "<select value={network}"
+    # literally, and broke the moment the value gained the membership guard that
+    # stops a select painting a name the form does not hold (a controlled select
+    # whose value is absent from its options renders the FIRST one, which is how
+    # "homelab" on screen came to be saved as "default"). The dropdown is what
+    # this test is about; how its value is computed is not.
+    for field, listname in (("network", "nets"), ("pool", "pools")):
+        assert re.search(r"<select value=\{[^}]*\b%s\b[^}]*\}" % field, form), \
+            f"the {field} answers are fetched but never offered as a choice"
+        assert f"{listname}.map(" in form, \
+            f"the {field} dropdown is not built from what the host reported"
 
 
 def test_an_inactive_network_is_labelled_rather_than_silently_offered(view):
@@ -399,7 +441,13 @@ def test_an_unprepared_host_is_not_asked_for_what_it_has_not_got(view):
     assert "has no network or pool to list" in form, (
         "nothing tells the operator why an unprepared host lists nothing, so the "
         "button still looks broken rather than premature")
-    assert "Manage" in form, "it does not say where preparing is actually done"
+    # Preparing moved out of this dialog and onto the host's own card, where it
+    # is now a visible button rather than something behind a word that named no
+    # action ("it's not intuitive for the user to click manage to see those
+    # options"). The form must still SAY so -- a dialog that drops the job
+    # without saying where it went is the fault this assertion exists for.
+    assert "Make this a hypervisor" in form, \
+        "it does not say where preparing is actually done"
 
 
 def test_a_successful_prepare_reads_back_what_it_created(view):
@@ -407,7 +455,7 @@ def test_a_successful_prepare_reads_back_what_it_created(view):
     operator go and press another button to discover whether they are really
     there is the same question again -- so a successful prepare runs the
     read-only check and reports its verdict instead of its own."""
-    manage = view[view.index("function ManageHypervisor"):]
+    manage = view[view.index("function HypervisorActions"):]
     assert "if (ended && ended.ok)" in manage, (
         "a successful prepare does not read anything back")
     assert "infra/hypervisor-check" in manage.split("if (ended && ended.ok)")[1][:900], (
@@ -424,12 +472,18 @@ def test_a_successful_prepare_reads_back_what_it_created(view):
 # assuming nothing but tests lives between two tests.
 
 def _provision_sh():
-    import re as _re
-    src = open("backend/hypervisor.py", encoding="utf-8").read()
-    m = _re.search(r"PROVISION_SH = r'''(.*?)'''", src, _re.S)
-    assert m, "PROVISION_SH is not where this test expects it"
-    return m.group(1)
+    """The script as it is actually SENT, not a slice of the source file.
 
+    This used to pull it out of hypervisor.py with a non-greedy regex, which
+    silently stopped working the moment PROVISION_SH was composed from parts:
+    it captured only the first fragment, so every assertion below examined a
+    script that stops before the packages are installed. The module already
+    builds DIAGNOSE_SH and REPAIR_SH by concatenation, so the regex was living
+    on borrowed time. Import the value; that is what runs on the host.
+    """
+    import backend.hypervisor as _h
+    assert "apt-get install" in _h.PROVISION_SH, "this is not the prepare script"
+    return _h.PROVISION_SH
 
 def test_every_privileged_call_carries_the_password():
     """Reported from a real prepare, and its own step list said it:

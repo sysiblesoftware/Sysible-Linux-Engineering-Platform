@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
-import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
+import { Field, Modal, useErr, CopyButton, SecretInput } from '../ui.jsx'
 
 // Infrastructure — a READ-ONLY status view of the VMs SLEP has built. Building and
 // the lifecycle actions (apply/destroy/configure/maintain/cadence) live in Projects
@@ -321,7 +321,8 @@ export function TestAuthModal({ r, onClose }) {
           </Field>
           {!credId && (
             <Field label="…or type a password to test">
-              <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="leave blank to use the saved one" autoComplete="off" />
+              <SecretInput value={password} onChange={(e) => setPassword(e.target.value)}
+                           placeholder="leave blank to use the saved one" />
             </Field>
           )}
         </>
@@ -396,7 +397,7 @@ export function PrepareJumpModal({ r, onClose }) {
       </p>
       <Field label="Jump host (hypervisor address)"><input value={host} onChange={(e) => setHost(e.target.value)} /></Field>
       <Field label="SSH username"><input value={user} onChange={(e) => setUser(e.target.value)} placeholder="admin" /></Field>
-      <Field label="Host password (used once)"><input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="off" /></Field>
+      <Field label="Host password (used once)"><input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" /></Field>
       {node}
       <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
         <button className="ghost sm" onClick={onClose}>Close</button>
@@ -435,7 +436,7 @@ export function DiagnoseModal({ r, onClose }) {
       {res && (res.note ? <div className="muted" style={{ whiteSpace: 'pre-wrap' }}>{res.note}</div> : (
         <div className="col" style={{ gap: 10 }}>
           {(res.results || []).map((h) => (
-            <div key={h.name} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '8px 10px' }}>
+            <div key={h.name} style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '8px 10px' }}>
               <div className="row" style={{ justifyContent: 'space-between' }}>
                 <b className="mono">{h.name}</b>
                 <span className="faint" style={{ fontSize: 11 }}>{h.state ? `domain: ${h.state}` : ''}</span>
@@ -559,7 +560,9 @@ export function CreateWizard({ onClose, onDone, project, editInfra }) {
   // Fields hidden from the flat grid in libvirt groups mode: the per-VM sizing each group
   // owns individually, plus name_prefix/hostname — in groups mode the GROUP NAME is the VM's
   // name and hostname, so a separate global prefix/hostname is redundant and confusing.
-  const perVmKeys = ['count', 'memory', 'vcpu', 'disk_size']
+  // python_interpreter is per-image, so in groups mode it belongs to the group
+  // editor and must not also sit in the shared option list above it.
+  const perVmKeys = ['count', 'memory', 'vcpu', 'disk_size', 'python_interpreter']
   const hiddenInGroups = [...perVmKeys, 'name_prefix', 'hostname']
 
   return (
@@ -592,7 +595,16 @@ export function CreateWizard({ onClose, onDone, project, editInfra }) {
       {provider === 'libvirt' && groupsOn && <LibvirtGroups values={values} set={set} catalog={cloudImages} />}
 
       <div className="task-palette" style={{ gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+        {/* EVERY OPTION THAT HAS ITS OWN CONTROL IS SKIPPED HERE, or the dialog
+            asks the same question twice. network and pool were missing from this
+            list: NetworkPoolPicker writes set('network') and set('pool'), which
+            are the very keys libvirt's schema declares, so the wizard drew each
+            one twice -- once as a dropdown of what the hypervisor really has,
+            once as free text several inches away, both moving together under
+            different labels. Measured at 25 labelled fields with two "Storage
+            pool" and two networks among them. */}
         {opts.filter((o) => !(provider === 'libvirt' && (o.key === 'uri' || o.key === 'base_volume' || o.key === 'base_image'
+          || o.key === 'network' || o.key === 'pool'
           || (groupsOn && hiddenInGroups.includes(o.key))))).map((o) => (
           <Field key={o.key} label={o.label}>
             {o.type === 'select'
@@ -602,9 +614,25 @@ export function CreateWizard({ onClose, onDone, project, editInfra }) {
               : o.type === 'textarea'
                 ? <textarea rows={2} value={values[o.key] ?? ''} onChange={(e) => set(o.key, e.target.value)}
                   style={{ fontFamily: 'ui-monospace,monospace', fontSize: 12 }} />
-                : <input type={o.type === 'number' ? 'number' : o.type === 'password' ? 'password' : 'text'}
-                  autoComplete={o.type === 'password' ? 'new-password' : undefined} value={values[o.key] ?? ''}
-                  onChange={(e) => set(o.key, o.type === 'number' ? Number(e.target.value) : e.target.value)} />}
+                : o.type === 'password'
+                  /* A SECRET REFERENCE IS NOT A SECRET, and this box hid the
+                     difference. Reported as "This field doesn't accept secrets".
+                     The server has accepted secrets.NAME here all along -- it
+                     resolves the reference and hashes the result into cloud-init
+                     -- but a plain type=password input stars out every character,
+                     so typing a NAME gave the same dots as typing a password and
+                     nothing on screen said the spelling was allowed. The same
+                     complaint was made once before, about the sudo field: "if I
+                     use secrets.sudo it **** stars it out so I can't see what I'm
+                     typing". SecretInput shows a reference in clear (it is a name,
+                     and the only way to check you typed it right) and masks a real
+                     password, with a toggle either way. */
+                  ? <SecretInput value={values[o.key] ?? ''}
+                                 onChange={(e) => set(o.key, e.target.value)}
+                                 placeholder="a password, or secrets.NAME" />
+                  : <input type={o.type === 'number' ? 'number' : 'text'}
+                    value={values[o.key] ?? ''}
+                    onChange={(e) => set(o.key, o.type === 'number' ? Number(e.target.value) : e.target.value)} />}
             {o.help && <div className="faint" style={{ fontSize: 11 }}>{o.help}</div>}
           </Field>
         ))}
@@ -706,7 +734,7 @@ const _DEFAULT_IMG = 'https://cloud-images.ubuntu.com/noble/current/noble-server
 
 function _blankGroup(values, catalog) {
   return {
-    name: '', count: 1, memory: '2048', vcpu: '2', disk_size: 20,
+    name: '', count: 1, memory: '2048', vcpu: '2', disk_size: 20, python_interpreter: '',
     base_image: (catalog && catalog[0] && catalog[0].url) || values.base_image || _DEFAULT_IMG,
     base_volume: '',
   }
@@ -737,6 +765,18 @@ function LibvirtGroups({ values, set, catalog }) {
             onChange={(e) => upd(i, { count: Number(e.target.value) })} /></Field>
           <Field label="Mem (MB)"><select value={String(g.memory)} onChange={(e) => upd(i, { memory: e.target.value })}>
             {['1024', '2048', '4096', '8192', '16384'].map((m) => <option key={m}>{m}</option>)}</select></Field>
+          {/* SET BEFORE THE BUILD, because there is no host to set it on after.
+              Ansible dies on every task on an image whose /usr/bin/python3 is
+              older than 3.7 -- openSUSE Leap ships 3.6 -- with a SyntaxError on
+              `from __future__ import annotations` that never says the word
+              Python. The fix is one host variable, but these VMs do not exist
+              until the apply runs and their inventory is generated from its
+              output: "I wouldn't be able to do that during the build". So it is
+              asked for here, on the group, and every VM it makes carries it. */}
+          <Field label="Python for Ansible (optional)">
+            <input value={g.python_interpreter || ''} placeholder="e.g. /usr/bin/python3.11"
+                   onChange={(e) => upd(i, { python_interpreter: e.target.value })} />
+          </Field>
           <Field label="vCPU"><select value={String(g.vcpu)} onChange={(e) => upd(i, { vcpu: e.target.value })}>
             {['1', '2', '4', '8'].map((m) => <option key={m}>{m}</option>)}</select></Field>
           <Field label="Disk (GB)"><input type="number" min="1" style={{ width: 68 }} value={g.disk_size}
@@ -912,7 +952,11 @@ function LibvirtConnect({ values, set }) {
   const [mode, setMode] = useState(startRemote ? 'remote' : 'local')
   const [host, setHost] = useState(_m ? _m[2].split(':')[0] : '')
   const [user, setUser] = useState(_m ? _m[1] : 'root')
-  const [pw, setPw] = useState('')             // one-time host password (or vault.NAME)
+  const [pw, setPw] = useState('')             // one-time host password (or secrets.NAME)
+  // Typing one is something you ASK for when the chosen record already carries a
+  // secret. See where this is rendered: "I shouldn't have to enter this
+  // information if the hypervisor was already registered."
+  const [pwOverride, setPwOverride] = useState(false)
   const [installing, setInstalling] = useState(null)  // {ok, output} | 'installing'
   const [key, setKey] = useState(null)        // {public_key, keyfile}
   const [hvTest, setHvTest] = useState(null)   // {ok, output} | 'testing'
@@ -924,6 +968,14 @@ function LibvirtConnect({ values, set }) {
   // are offered in the selector above as a third kind of connection, and picking
   // one fills the fields from the record rather than from memory.
   const [saved, setSaved] = useState([])
+
+  // WHICH RECORD IS CHOSEN, in one place. `mode` is 'local', 'remote', or
+  // 'saved:<id>'; everything that should come from a registered hypervisor
+  // rather than from the operator's fingers reads these two.
+  const hvRecord = mode.startsWith('saved:')
+    ? saved.find((x) => String(x.id) === mode.slice(6)) || null
+    : null
+  const hvSecret = ((hvRecord && hvRecord.sudo_secret) || '').trim()
   useEffect(() => {
     let live = true
     api('hypervisors').then((d) => { if (live) setSaved(d.hypervisors || []) }).catch(() => {})
@@ -1091,18 +1143,58 @@ function LibvirtConnect({ values, set }) {
             <Field label="SSH user"><input value={user} onChange={(e) => setUser(e.target.value)} placeholder="root / admin" /></Field>
           </div>
           )}
-          {/* One-time password: let SLEP install its key for you, breaking the
-              chicken-and-egg (key auth can't work until the key is on the host).
-              The password is used once and never stored; it may be a Vault variable. */}
+          {/* ASK FOR WHAT THE RECORD DOES NOT ALREADY HAVE.
+              Reported as "I shouldn't have to enter this information if the
+              hypervisor was already registered", with a saved hypervisor chosen
+              above and an empty password box below it. The address, user,
+              network and pool were already coming from the record; the password
+              was the one thing still being asked for twice.
+
+              The server has done the right thing all along -- _hypervisor_ssh_target
+              falls back to the record's own sudo_secret when it is handed a
+              hypervisor_id and no password. This form simply never sent the id,
+              so the fallback could not fire and the box had to be filled by hand.
+
+              Same shape as the host card: no empty password box beside a saved
+              secret, because such a box is both a thing to fill in and something
+              a browser can fill in for you. */}
+          {hvSecret && !pwOverride ? (
+            <div className="row" style={{ gap: 8, alignItems: 'center', marginTop: 8 }}>
+              <span className="faint" style={{ fontSize: 12.5 }}>
+                Host password — using <span className="mono">{hvSecret}</span> from this hypervisor.
+              </span>
+              <button type="button" className="ghost sm" onClick={() => setPwOverride(true)}>
+                Use a different one once
+              </button>
+            </div>
+          ) : (
           <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
-            <Field label="Host password (one-time — installs SLEP’s key; or vault.NAME)">
-              <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} placeholder="password or vault.kvm_pw" />
+            <Field label={hvSecret
+                            ? `Host password — for this one call, instead of ${hvSecret}`
+                            : 'Host password (one-time — installs SLEP’s key; or secrets.NAME)'}>
+              <SecretInput value={pw} autoFocus={pwOverride}
+                           onChange={(e) => setPw(e.target.value)}
+                           placeholder="password or secrets.kvm_pw" />
             </Field>
-            <button className="primary sm" disabled={installing === 'installing' || !host || !pw}
+            {hvSecret && (
+              <button type="button" className="ghost sm"
+                      onClick={() => { setPwOverride(false); setPw('') }}>
+                Go back to {hvSecret}
+              </button>
+            )}
+          </div>
+          )}
+          <div className="row" style={{ gap: 10, marginTop: 8, alignItems: 'flex-end' }}>
+            <button className="primary sm"
+              disabled={installing === 'installing' || !host || (!pw && !hvSecret)}
               onClick={() => wrap(async () => {
                 setInstalling('installing')
                 try {
-                  const r = await api('infra/install-hypervisor-key', { method: 'POST', json: { host: host.trim(), user: user.trim(), password: pw.trim() } })
+                  const r = await api('infra/install-hypervisor-key', { method: 'POST', json: {
+                    host: host.trim(), user: user.trim(), password: pw.trim(),
+                    // The id is what lets the server fall back to this record's
+                    // own secret when the box above is deliberately empty.
+                    ...(hvRecord ? { hypervisor_id: hvRecord.id } : {}) } })
                   setInstalling(r)
                   // Point the qemu+ssh URI at the key we just installed — this is what
                   // was missing: the key was on the host but the URI never referenced it.
@@ -1166,7 +1258,7 @@ function LibvirtConnect({ values, set }) {
           /etc/os-release ID/ID_LIKE chain, so Mint and Sysible Server are the same
           branch without being named. */}
       {mode === 'remote' && (
-        <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
+        <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--line)' }}>
           <div className="faint" style={{ fontSize: 12, marginBottom: 6 }}>
             Host not a hypervisor yet, or VMs failing to start? These run over SSH on{' '}
             <span className="mono">{(user || 'root')}@{host || '…'}</span> and need the host password above for sudo.

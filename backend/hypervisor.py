@@ -24,19 +24,46 @@ collapsing into a single wall of output with no indication of how far it got.
 MARK = "SYSIBLE_STEP"
 
 STEP_LABELS = {
+    "agent": "Sysible agent's libvirt access",
     "sudo": "Administrative access",
     "os": "Identify the distribution",
     "virt": "CPU virtualisation",
     "packages": "Install KVM and libvirt",
     "daemon": "Start the libvirt daemon",
     "group": "Grant the account libvirt access",
-    "pool": "Default storage pool",
-    "network": "Default network",
+    # NOT "Default storage pool" / "Default network". The check reads the names
+    # the hypervisor record carries, so a host set to `homelab` was being told it
+    # was not ready because a network it deliberately does not use was absent.
+    "pool": "Storage pool",
+    "network": "Network",
     "verify": "Verify",
 }
 
 # Families we know how to install on. The KEY is what the script resolves an
 # ID/ID_LIKE chain down to; every derivative rides in on its parent's name.
+# THE ONE FAMILY MAPPING. Shared by the prepare script and the readiness check
+# so the two can never disagree about which distributions SLEP supports -- the
+# check used to print the raw os-release ID and never resolve it, so a host SLEP
+# cannot prepare passed "Test this host" green and then met "Unrecognised
+# distribution" the moment Prepare ran. family_for() below is the Python mirror,
+# and a test holds all three together.
+#
+# Expects ID and ID_LIKE to be set; leaves `fam` set to a FAMILIES entry or ''.
+_FAMILY_SH = r'''
+fam=''
+for t in ${ID:-} ${ID_LIKE:-}; do
+  case "$t" in
+    debian|ubuntu)                        fam=debian ;;
+    rhel|centos|fedora|rocky|almalinux|ol) fam=rhel ;;
+    opensuse*|suse|sles|sled)             fam=suse ;;
+    arch|archarm|manjaro)                 fam=arch ;;
+    alpine)                               fam=alpine ;;
+  esac
+  [ -n "$fam" ] && break
+done
+'''.lstrip("\n")   # composed inline, so it must not add a blank line
+
+
 FAMILIES = ("debian", "rhel", "suse", "arch", "alpine")
 
 
@@ -146,18 +173,7 @@ fi
 # ------------------------------------------------------------ which distro is it
 ID=''; ID_LIKE=''; PRETTY_NAME=''
 if [ -r /etc/os-release ]; then . /etc/os-release 2>/dev/null || true; fi
-fam=''
-for t in ${ID:-} ${ID_LIKE:-}; do
-  case "$t" in
-    debian|ubuntu)                        fam=debian ;;
-    rhel|centos|fedora|rocky|almalinux|ol) fam=rhel ;;
-    opensuse*|suse|sles|sled)             fam=suse ;;
-    arch|archarm|manjaro)                 fam=arch ;;
-    alpine)                               fam=alpine ;;
-  esac
-  [ -n "$fam" ] && break
-done
-if [ -z "$fam" ]; then
+''' + _FAMILY_SH + r'''if [ -z "$fam" ]; then
   S os failed "Unrecognised distribution (ID=${ID:-?} ID_LIKE=${ID_LIKE:-none}). Install qemu-kvm, libvirt and virtinst on it by hand, then connect to it as an existing hypervisor."
   exit 11
 fi
@@ -252,50 +268,121 @@ else
   done
   added="$(printf '%s' "$added" | sed 's/^ //')"
 fi
+# THE SYSIBLE AGENT'S ACCOUNT TOO, not only the one SLEP logs in as.
+#
+# Asked for after the Controller console's Virtual Machines tab failed on this
+# very host with:
+#
+#   error: failed to connect to the hypervisor
+#   error: authentication unavailable: no polkit agent available to authenticate
+#          action 'org.libvirt.unix.manage'
+#
+# "it ran as admin who wasn't in that group. I guess it's because I created that
+# account locally and didn't add it to the group. That should be a slep
+# hypervisor create function to put that user in that group."
+#
+# Quite right. Preparing a hypervisor already grants libvirt access -- but only
+# to `$me`, the account SLEP itself arrives as over SSH. The Controller's agent
+# runs as whatever account it was installed under, and libvirt refers any caller
+# that is neither root nor in the group to polkit, which a dispatched command
+# cannot answer. So one machine was a working hypervisor for SLEP and a dead tab
+# for the Controller.
+#
+# The account is not guessed: systemd is asked what the unit actually runs as.
+# Nothing happens when there is no agent here, when it runs as root, or when it
+# is the account SLEP has already dealt with.
+agent_user=''
+if command -v systemctl >/dev/null 2>&1; then
+  agent_user="$(systemctl show -p User --value sysible-agent 2>/dev/null | tr -d '\r')"
+fi
+agent_added=''
+if [ -n "$agent_user" ] && [ "$agent_user" != root ] && [ "$agent_user" != "$me" ] \
+   && id -u "$agent_user" >/dev/null 2>&1; then
+  for g in libvirt libvirtd kvm; do
+    if getent group "$g" >/dev/null 2>&1; then
+      $SUDO usermod -aG "$g" "$agent_user" >/dev/null 2>&1 && agent_added="$agent_added $g"
+    fi
+  done
+  agent_added="$(printf '%s' "$agent_added" | sed 's/^ //')"
+fi
+
 if [ -n "$added" ]; then
   S group ok "$me is in: $added (a new SSH session picks this up)"
 else
   S group failed "Could not add $me to a libvirt group. qemu+ssh can log in but every VM operation will be denied."
 fi
 
+if [ -n "$agent_added" ]; then
+  # The agent is long-lived, so unlike an SSH login it does NOT pick the new
+  # membership up by itself -- a process keeps the groups it started with.
+  S agent ok "$agent_user (the Sysible agent) is in: $agent_added -- restart it to pick this up: systemctl restart sysible-agent"
+elif [ -n "$agent_user" ] && [ "$agent_user" != root ] && [ "$agent_user" != "$me" ]; then
+  S agent failed "The Sysible agent runs as '$agent_user' here and could not be added to a libvirt group. Its Virtual Machines tab stays refused by polkit until it is."
+fi
+
+# THE NAMES THIS HYPERVISOR IS SET TO, not "default".
+#
+# Reported with a card reading "network homelab · pool default" and a prepare
+# run that answered:
+#
+#   ✗ Network: No active 'default' network. Either define one on the host, or
+#     point the project at a bridge instead.
+#
+# on a host where `homelab` was defined and active -- the operator had chosen it,
+# and Test this host had already said "network 'homelab' is active" on the very
+# same screen. CHECK_SH was taught to read these names when that was first
+# reported ("Why is this trying to find a default network. I have designated the
+# network"); this script, which does the actual work, was left behind. So the
+# check passed on homelab and the prepare failed on default.
+_POOL="${SYSIBLE_POOL:-default}"
+_NET="${SYSIBLE_NET:-default}"
+
 # ----------------------------------------------------------------------- pool
 POOLDIR=/var/lib/libvirt/images
-if $SUDO virsh -c qemu:///system pool-info default >/dev/null 2>&1; then
+if $SUDO virsh -c qemu:///system pool-info "$_POOL" >/dev/null 2>&1; then
   pstate=already
 else
-  $SUDO virsh -c qemu:///system pool-define-as default dir --target "$POOLDIR" >/dev/null 2>&1 || true
+  $SUDO virsh -c qemu:///system pool-define-as "$_POOL" dir --target "$POOLDIR" >/dev/null 2>&1 || true
   pstate=defined
 fi
-$SUDO virsh -c qemu:///system pool-build default >/dev/null 2>&1 || true
-$SUDO virsh -c qemu:///system pool-start default >/dev/null 2>&1 || true
-$SUDO virsh -c qemu:///system pool-autostart default >/dev/null 2>&1 || true
-if $SUDO virsh -c qemu:///system pool-info default 2>/dev/null | grep -qi 'state: *running'; then
+$SUDO virsh -c qemu:///system pool-build "$_POOL" >/dev/null 2>&1 || true
+$SUDO virsh -c qemu:///system pool-start "$_POOL" >/dev/null 2>&1 || true
+$SUDO virsh -c qemu:///system pool-autostart "$_POOL" >/dev/null 2>&1 || true
+if $SUDO virsh -c qemu:///system pool-info "$_POOL" 2>/dev/null | grep -qi 'state: *running'; then
   # A VM's disk is a copy-on-write clone whose BACKING file is the base image, and
   # the qemu process (not libvirtd) opens that whole chain as its own unprivileged
   # user. If the pool directory is not traversable by it, every VM fails to start
   # with "Could not open <base>.qcow2: Permission denied" even though libvirtd,
   # being root, created the files perfectly well.
   $SUDO chmod o+x "$POOLDIR" 2>/dev/null || true
-  S pool ok "default -> $POOLDIR ($pstate, autostart on)"
+  S pool ok "$_POOL -> $POOLDIR ($pstate, autostart on)"
 else
-  S pool failed "The default storage pool is defined but will not start. On the host: virsh pool-start default"
+  S pool failed "The '$_POOL' storage pool is defined but will not start. On the host: virsh pool-start $_POOL"
 fi
 
 # -------------------------------------------------------------------- network
-if $SUDO virsh -c qemu:///system net-info default >/dev/null 2>&1; then
+if $SUDO virsh -c qemu:///system net-info "$_NET" >/dev/null 2>&1; then
   nstate=already
-else
+elif [ "$_NET" = default ]; then
+  # Only the STOCK network can be defined blind, and the name comes from inside
+  # the XML -- virsh net-define reads <name>default</name> out of the file, so
+  # this branch cannot conjure a 'homelab'. Trying it anyway would define a
+  # second 'default' on a host that wanted something else entirely.
   for x in /usr/share/libvirt/networks/default.xml /usr/share/libvirt/networks/default-network.xml; do
     [ -r "$x" ] && $SUDO virsh -c qemu:///system net-define "$x" >/dev/null 2>&1 && nstate=defined && break
   done
   nstate="${nstate:-missing}"
-fi
-$SUDO virsh -c qemu:///system net-start default >/dev/null 2>&1 || true
-$SUDO virsh -c qemu:///system net-autostart default >/dev/null 2>&1 || true
-if $SUDO virsh -c qemu:///system net-info default 2>/dev/null | grep -qi 'active: *yes'; then
-  S network ok "default is active ($nstate, autostart on)"
 else
+  nstate=missing
+fi
+$SUDO virsh -c qemu:///system net-start "$_NET" >/dev/null 2>&1 || true
+$SUDO virsh -c qemu:///system net-autostart "$_NET" >/dev/null 2>&1 || true
+if $SUDO virsh -c qemu:///system net-info "$_NET" 2>/dev/null | grep -qi 'active: *yes'; then
+  S network ok "$_NET is active ($nstate, autostart on)"
+elif [ "$_NET" = default ]; then
   S network failed "No active 'default' network. Either define one on the host, or point the project at a bridge instead."
+else
+  S network failed "No network called '$_NET' on this host. Define it there (virsh net-define), or point this hypervisor at a network the host does have."
 fi
 
 # --------------------------------------------------------------------- verify
@@ -379,10 +466,27 @@ if [ -r /etc/os-release ]; then
   OSID="$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"' | head -1)"
   OSLIKE="$(sed -n 's/^ID_LIKE=//p' /etc/os-release | tr -d '"' | head -1)"
 fi
-if [ -n "$OSID" ]; then
-  if [ -n "$OSLIKE" ]; then S os ok "$OSID (like $OSLIKE)"; else S os ok "$OSID"; fi
-else
+if [ -z "$OSID" ]; then
   S os failed 'no /etc/os-release -- cannot tell which package family this host uses'
+else
+# _FAMILY_SH reads ID/ID_LIKE. This script reads os-release with sed rather than
+# sourcing it -- a read-only check does not execute a file it is inspecting --
+# so hand it the names it expects.
+ID="$OSID"; ID_LIKE="$OSLIKE"
+''' + _FAMILY_SH + r'''  if [ -n "$fam" ]; then
+    S os ok "$OSID${OSLIKE:+ (like $OSLIKE)} -> $fam"
+  elif command -v virsh >/dev/null 2>&1; then
+    # ALREADY A HYPERVISOR. SLEP could not INSTALL libvirt on a distro it has no
+    # package list for, but it does not need to: this host already has one, and
+    # the checks below are what decide whether it is usable. Failing here would
+    # turn a working hand-built hypervisor red for a step it does not need.
+    S os ok "$OSID${OSLIKE:+ (like $OSLIKE)} -- not a family SLEP can install packages for, but libvirt is already here"
+  else
+    # The check exists so the operator learns this BEFORE clicking Prepare.
+    # Reporting the raw ID and calling it ok was a green light for a step that
+    # refuses with exactly this message.
+    S os failed "Unrecognised distribution (ID=$OSID ID_LIKE=${OSLIKE:-none}) and libvirt is not installed. SLEP cannot prepare this host: install qemu-kvm, libvirt and virtinst on it by hand, then connect to it as an existing hypervisor."
+  fi
 fi
 
 # Both halves, because they fail for different reasons and have different fixes:
@@ -410,15 +514,20 @@ else
     S libvirt failed "libvirtd is not answering: $(printf '%s' "$V_OUT" | head -1)"
   fi
   if [ "$V_OK" -eq 1 ]; then
-    PST="$($SUDO virsh -c qemu:///system pool-info default 2>/dev/null | sed -n 's/^State: *//p' | head -1)"
-    if [ -n "$PST" ]; then S pool ok "default pool is $PST"
-    else S pool failed 'no default storage pool -- there is nowhere to create disks'; fi
-    NST="$($SUDO virsh -c qemu:///system net-info default 2>/dev/null | sed -n 's/^Active: *//p' | head -1)"
+    # THE NAMES THIS HYPERVISOR IS SET TO, not "default". The caller passes
+    # SYSIBLE_POOL / SYSIBLE_NET from the saved record; the fallback keeps a
+    # record written before those fields existed checking what it always did.
+    _POOL="${SYSIBLE_POOL:-default}"
+    _NET="${SYSIBLE_NET:-default}"
+    PST="$($SUDO virsh -c qemu:///system pool-info "$_POOL" 2>/dev/null | sed -n 's/^State: *//p' | head -1)"
+    if [ -n "$PST" ]; then S pool ok "pool '$_POOL' is $PST"
+    else S pool failed "no storage pool called '$_POOL' -- there is nowhere to create disks"; fi
+    NST="$($SUDO virsh -c qemu:///system net-info "$_NET" 2>/dev/null | sed -n 's/^Active: *//p' | head -1)"
     if [ -n "$NST" ]; then
-      if [ "$NST" = "yes" ]; then S network ok 'default network is active'
-      else S network failed 'the default network is defined but not active -- VMs will get no address'; fi
+      if [ "$NST" = "yes" ]; then S network ok "network '$_NET' is active"
+      else S network failed "network '$_NET' is defined but not active -- VMs will get no address"; fi
     else
-      S network failed 'no default network -- VMs will have nothing to attach to'
+      S network failed "no network called '$_NET' on this host -- VMs will have nothing to attach to"
     fi
     NVM="$($SUDO virsh -c qemu:///system list --all --name 2>/dev/null | grep -c '[^[:space:]]' || true)"
     S vms ok "${NVM:-0} defined on this host"
@@ -769,8 +878,11 @@ REPAIR_SH = _PREAMBLE_SH + _QEMU_ID_SH + _REPAIR_BODY
 # So: state, lease, that log, and any security denial naming the domain. Read-only.
 BOOT_STEP_LABELS = {
     "domains": "VMs found",
+    "netmode": "How this network hands out addresses",
     "state": "VM state",
     "lease": "DHCP lease",
+    "dhcpreq": "Did the VM even ask?",
+    "siblings": "Compared with the others",
     "qemulog": "What qemu said",
     "denial": "Security denial",
     "hint": "Most likely cause",
@@ -803,7 +915,42 @@ else
   S domains ok "$(printf '%s' "$doms" | tr '\n' ' ')"
 fi
 
+# WHICH KIND OF NETWORK THIS IS, before reading anything into an empty lease
+# table. libvirt only runs dnsmasq for a network it routes (nat/route/isolated).
+# For <forward mode='bridge'/> the VMs sit on the host LAN, the LAN's DHCP server
+# answers them, and `net-dhcp-leases` is empty FOREVER -- for a perfectly healthy
+# VM with a perfectly good address.
+#
+# Everything below used to read that emptiness as a fault and say "it booted and
+# never asked for an address. Look at the guest, not the hypervisor", which sends
+# the operator to search a guest that is fine. And it is the same mistake the run
+# log made, listing "no VM forces address detection through the QEMU guest agent"
+# as a cause RULED OUT -- on a bridged network that is the cause.
+netxml="$($V net-dumpxml "$NET" 2>/dev/null || true)"
+NETFWD="$(printf '%s' "$netxml" | sed -n "s/.*<forward[^>]*mode='\([a-z]*\)'.*/\1/p" | head -1)"
+NETDHCP=0
+printf '%s' "$netxml" | grep -q '<dhcp>' && NETDHCP=1
+if [ -z "$netxml" ]; then
+  NETLEASES=unknown
+  S netmode failed "Could not read network '$NET' on this host, so there is no telling where its addresses come from."
+elif [ "$NETFWD" = bridge ]; then
+  NETLEASES=no
+  S netmode failed "Network '$NET' is bridged (forward mode='bridge') -- the VMs are on the host LAN and the LAN's DHCP server answers them, so libvirt keeps no lease table for this network and never will. The only way to READ a VM's address here is the QEMU guest agent, so Terraform's wait_for_lease can never succeed: set the project's network mode to 'bridge' in Build infrastructure, which gives the domain qemu_agent = true."
+elif [ "$NETDHCP" -eq 0 ]; then
+  # A ROUTED NETWORK CAN STILL HAVE NO DHCP. forward mode='nat' only says libvirt
+  # routes it; the <dhcp><range> block is what makes dnsmasq hand out addresses,
+  # and it is optional. Without it the VMs are expected to be configured
+  # statically, there is no lease to wait for, and the symptom is identical to
+  # the bridged case -- so it is named separately, because the remedy is not.
+  NETLEASES=no
+  S netmode failed "Network '$NET' is ${NETFWD:-routed} but has no <dhcp> range defined, so libvirt hands out no addresses on it and keeps no leases. Either add a range to the network (virsh net-edit '$NET') or give the VMs static addresses -- Terraform's wait_for_lease cannot succeed as things stand."
+else
+  NETLEASES=yes
+  S netmode ok "Network '$NET' is ${NETFWD:-routed} with its own DHCP, so a missing lease really is a missing lease."
+fi
+
 leases="$($V net-dhcp-leases "$NET" 2>/dev/null || true)"
+HAVE=0; LACK=0; LACKING=''
 
 for d in $doms; do
   st="$($V domstate "$d" 2>/dev/null || echo unknown)"
@@ -812,12 +959,47 @@ for d in $doms; do
 
   mac="$($V domiflist "$d" 2>/dev/null | awk 'NR>2 && $5 ~ /:/ {print $5; exit}')"
   if [ -n "$mac" ] && printf '%s' "$leases" | grep -qi "$mac"; then
+    HAVE=$((HAVE+1))
     S lease ok "$d has a lease: $(printf '%s' "$leases" | grep -i "$mac" | awk '{print $5}')"
   elif [ -n "$mac" ] && [ "$st" != "running" ]; then
     # Not a separate problem: it follows from the state above. Said, not crossed.
     S lease ok "$d ($mac) has no lease, which follows from it not running."
+  elif [ -n "$mac" ] && [ "$NETLEASES" = no ]; then
+    # Not a fault. There is no lease table on this network for anything to be in.
+    S lease ok "$d ($mac) has no lease because network '$NET' keeps none -- see above. Its address, if it has one, is on the LAN and only the guest agent can report it."
+  elif [ -n "$mac" ] && [ "$NETLEASES" = unknown ]; then
+    S lease failed "$d ($mac) is running with no lease on '$NET', and this host would not say what kind of network that is -- so whether a lease was ever expected is unknown."
   elif [ -n "$mac" ]; then
-    S lease failed "$d ($mac) is running but has no lease on network '$NET' -- it booted and never asked for an address. Look at the guest, not the hypervisor."
+    LACK=$((LACK+1)); LACKING="$LACKING $d"
+    S lease failed "$d ($mac) is running but has no lease on network '$NET'."
+  fi
+
+  # DID THE GUEST EVER ASK? The question the lease answer cannot settle.
+  #
+  # "it booted and never asked for an address. Look at the guest, not the
+  # hypervisor" was an ASSUMPTION: an absent lease is equally consistent with a
+  # request that was made and never answered. Told to look at the guest, an
+  # operator has nothing to look AT -- the generated domain's console is a pty
+  # and is not retained, so there is no record of the boot at all.
+  #
+  # libvirt's own dnsmasq logs every DHCPDISCOVER it hears, by MAC, to the host
+  # journal. That is the evidence, it already exists, and nothing was reading it.
+  # Heard = the guest is alive and asking, and the fault is this side. Not heard,
+  # on a network that does hand out leases = the guest never spoke, and the fault
+  # really is inside the VM -- now said as a finding rather than a guess.
+  if [ -n "$mac" ] && [ "$NETLEASES" = yes ]; then
+    heard=""
+    if command -v journalctl >/dev/null 2>&1; then
+      heard="$($SUDO journalctl --since '-6 hours' --no-pager 2>/dev/null | grep -i "$mac" | grep -iE 'dhcp' | tail -2)"
+    fi
+    if [ -z "$heard" ] && $SUDO test -r /var/log/syslog; then
+      heard="$($SUDO grep -i "$mac" /var/log/syslog 2>/dev/null | grep -iE 'dhcp' | tail -2)"
+    fi
+    if [ -n "$heard" ]; then
+      S dhcpreq ok "$d asked: $(printf '%s' "$heard" | tr '\n' ' ' | tail -c 300)"
+    else
+      S dhcpreq failed "Nothing in this host's logs shows $mac sending a DHCP request, so $d never asked for an address. The fault is inside the VM -- cloud-init or its network unit -- not on the hypervisor."
+    fi
   fi
 
   # qemu's own stderr. The one thing that is always kept, and the one place
@@ -833,6 +1015,23 @@ for d in $doms; do
     S qemulog failed "$d has no $log -- it may never have been started."
   fi
 done
+
+# WHAT THE WORKING VMs RULE OUT. The single most informative fact on the screen,
+# and the diagnostic never said it: it reported each VM on its own and left the
+# operator to notice that six of seven were fine.
+#
+# Reported exactly that way -- an apply failed on libvirt_domain.vm_arch_lab[0],
+# the lease table held arch-lab-2 at 192.168.100.90, and five other VMs besides.
+# Same image, same spec, same network, same host: one instance of a pair had an
+# address and the other did not. Everything shared is therefore innocent, which
+# is worth saying OUT LOUD, because the alternative is an evening spent on the
+# network, the distro and the CPU -- all of which were ruled out by a VM sitting
+# in the same table.
+if [ "$HAVE" -gt 0 ] && [ "$LACK" -gt 0 ]; then
+  S siblings failed "$HAVE VM(s) here have addresses and $LACK do not ($(printf '%s' "$LACKING" | sed 's/^ //')). Whatever is wrong is specific to those: the network '$NET', this hypervisor, and any image or spec shared with a working VM are all ruled out by the ones that work. Compare the failing VM's own qemu log and cloud-init with a working sibling's."
+elif [ "$LACK" -gt 0 ] && [ "$HAVE" -eq 0 ]; then
+  S siblings failed "No VM here has an address, so this is not one guest misbehaving -- look at what they share: the network '$NET', the image, and this host."
+fi
 
 # A denial naming any of these domains. AppArmor logs to dmesg, the kernel journal
 # or auditd depending on the host -- tonight dmesg was empty while auditd had every

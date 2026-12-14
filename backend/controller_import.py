@@ -24,7 +24,7 @@ import ipaddress
 import os
 import re
 import socket
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -133,7 +133,7 @@ def gateway_instead_of_controller(pem: str, url: str) -> str:
     """
     if certificate_common_name(pem).strip().lower() != SLOP_GATEWAY_CN:
         return ""
-    u = urlparse(url if "://" in url else "https://" + url)
+    u = urlparse(_with_scheme(url))
     host = u.hostname or url
     return (f"{url} is the Sysible platform gateway, not a Controller — the "
             f"certificate it presents is the gateway's own ({SLOP_GATEWAY_CN}). "
@@ -265,18 +265,46 @@ def _is_cert_error(exc) -> bool:
             or "fingerprints did not match" in s)
 
 
+# A SCHEME NEEDS ITS COLON, and the helpful guess below hides it when it is
+# missing. "https//host" contains no "://", so `url if "://" in url else
+# "https://" + url` builds "https://https//host": urlparse then reads the
+# HOSTNAME as "https", and the failure comes back as
+#
+#   could not fetch the Controller's certificate: [Errno -2] Name or service not known
+#
+# which sends an operator to look at their DNS for a typo that is on the screen
+# in front of them -- and the Controller they are trying to reach is up and
+# answering the whole time. Caught BEFORE the guess, because after it the
+# evidence is gone.
+_SCHEME_NO_COLON = re.compile(r"^(https?)//", re.I)
+
+
+def _with_scheme(url: str) -> str:
+    """A Controller URL with its scheme, or a refusal that names the mistake."""
+    raw = (url or "").strip()
+    if not raw:
+        raise ControllerImportError("No Controller URL was given.")
+    m = _SCHEME_NO_COLON.match(raw)
+    if m:
+        rest = raw[len(m.group(0)):]
+        raise ControllerImportError(
+            "The Controller URL is missing the colon after the scheme: write "
+            "%s://%s rather than %s" % (m.group(1).lower(), rest, raw))
+    return raw if "://" in raw else "https://" + raw
+
+
 def fetch_server_cert(base_url: str) -> str:
     """Retrieve the Controller's leaf TLS certificate as PEM WITHOUT verifying it — for
     trust-on-first-use pinning of a self-signed/on-prem Controller. https only; SSRF-guarded
     (no loopback/metadata). Raises ControllerImportError if it can't be fetched."""
     import ssl
-    u = urlparse(base_url if "://" in base_url else "https://" + base_url)
+    u = urlparse(_with_scheme(base_url))
     if u.scheme != "https":
         raise ControllerImportError("A certificate can only be pinned for an https Controller.")
     host = u.hostname
     if not host:
         raise ControllerImportError("Invalid Controller URL.")
-    _guard_url(base_url if "://" in base_url else "https://" + base_url)
+    _guard_url(_with_scheme(base_url))
     try:
         return ssl.get_server_certificate((host, u.port or 443), timeout=15)
     except Exception as e:  # noqa: BLE001
@@ -338,7 +366,7 @@ def _guard_url(url: str) -> None:
 # The group after the scheme must not be another slash, so a correct
 # "https://host" matches and is rewritten to itself, while "httpsfoo.example"
 # does not match at all and stays the hostname it is.
-_MISTYPED_SCHEME = re.compile(r"^(https?)(?::/{0,2}|/{2})(?!/)(.*)$", re.I)
+_MISTYPED_SCHEME = re.compile(r"^(https?)(?::/{0,2}|/{2})(?!/)(.*)\Z", re.I)
 
 
 def _normalize_base(url: str) -> str:
@@ -382,6 +410,52 @@ def _get(base_url: str, path: str, api_key: str, allow_404: bool = False):
         return resp.json()
     except ValueError:
         raise ControllerImportError(f"The Controller's {path} response was not JSON.")
+
+
+def _delete(base_url: str, path: str, api_key: str, allow_404: bool = False):
+    """DELETE base_url+path with the Controller API key. Mirrors _get: same URL
+    guard, same auth header, same error vocabulary. Returns True when the
+    Controller removed it, False on a tolerated 404."""
+    url = base_url + path
+    _guard_url(url)
+    try:
+        resp = _http().delete(url, headers={"X-API-Key": api_key}, timeout=20)
+    except requests.exceptions.RequestException as e:
+        raise ControllerImportError(f"Could not reach the Controller at {url}: {e}")
+    if resp.status_code in (401, 403):
+        raise ControllerImportError("The Controller rejected that API key.")
+    if resp.status_code == 404:
+        if allow_404:
+            return False
+        raise ControllerImportError(f"The Controller has no {path}.")
+    if resp.status_code not in (200, 202, 204):
+        raise ControllerImportError(f"The Controller returned HTTP {resp.status_code} for {path}.")
+    return True
+
+
+@_accepts_cert
+def delete_agent(controller_url: str, api_key: str, host_id: str) -> bool:
+    """Remove ONE agent's record from the Controller (DELETE /agents/{host_id}).
+
+    For a machine that no longer exists. A destroyed VM cannot disenroll itself:
+    disenroll_agent.sh runs ON the host and authenticates with the agent secret
+    from its state file, and both went with the disk. So nothing ever told the
+    Controller, every rebuild self-enrolled as a NEW agent -- same hostname, new
+    DHCP lease -- and the host list doubled on every run.
+
+    It cannot be deduplicated at the Controller's end instead:
+    _find_supersedable_agent() adopts a stale record rather than creating a
+    duplicate, but requires the IP to match, and deliberately so -- hostname and
+    IP arrive in an unauthenticated request body, so adopting on hostname alone
+    would let anyone holding a fresh enroll token seize another host's record.
+    The caller that destroyed the machine is the one that knows, so it tells.
+
+    Returns True if the Controller removed it, False if it had no such host."""
+    base = _normalize_base(controller_url)
+    hid = str(host_id or "").strip()
+    if not hid:
+        return False
+    return _delete(base, "/agents/" + quote(hid, safe=""), api_key, allow_404=True)
 
 
 class ControllerMFARequired(ControllerImportError):

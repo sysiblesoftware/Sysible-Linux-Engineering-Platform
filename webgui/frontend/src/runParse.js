@@ -65,6 +65,11 @@ export function parseTerraform(text) {
   const resources = {}
   const res = (addr) => resources[addr] || (resources[addr] = { action: 'noop', status: 'planned' })
   let plan = null, applied = null, errored = false
+  // Every "Error:" block, in order. The ADDRESS an error is about arrives two
+  // lines later, on the "  with <addr>," line, so the message waits in
+  // pendingErr until that line names its resource.
+  const errors = []
+  let pendingErr = null
   // Track the resource whose plan block we're inside so we can capture its real
   // `name = "…"` attribute (the VM's name, e.g. prod-web-1) — shown in the viz
   // instead of a generic "Machine N". Only the first name per block is the
@@ -95,9 +100,26 @@ export function parseTerraform(text) {
       applied = { add: +m[1], change: +m[2], destroy: +m[3] }
     } else if ((m = line.match(/Destroy complete!\s*Resources:\s*(\d+) destroyed/))) {
       applied = { add: 0, change: 0, destroy: +m[1] }
-    } else if (/^Error:/.test(line)) errored = true
+    } else if ((m = line.match(/^Error:\s*(.*)$/))) {
+      // A terraform failure used to set ONE global flag and nothing else, so no
+      // resource was ever marked failed and the run graphic could not draw a
+      // single red dot however badly the apply went -- reported as "erroring on
+      // terraform but not showing any red on it".
+      errored = true; blockAddr = null
+      pendingErr = { message: m[1].trim(), addr: null }
+      errors.push(pendingErr)
+    } else if (/^Warning:/.test(line)) {
+      // A warning block has the same "  with <addr>," shape. Dropping the
+      // pending message here stops a warning's address claiming an error.
+      pendingErr = null; blockAddr = null
+    } else if (pendingErr && (m = line.match(/^\s+with\s+(\S+?),\s*$/))) {
+      pendingErr.addr = m[1]
+      const r = res(m[1])
+      r.status = 'error'; r.error = pendingErr.message; r.elapsed = null
+      pendingErr = null
+    }
   }
-  return { engine: 'terraform', resources, plan, applied, errored }
+  return { engine: 'terraform', resources, plan, applied, errored, errors }
 }
 
 
@@ -137,5 +159,9 @@ export function parseRun(engine, text) {
   // The pipeline's auto-inventory pseudo-step has no host/task model — its viz
   // reads the summary straight from the log, so hand back the raw text.
   if (engine === 'inventory') return { raw: text || '' }
+  // Same for 'decom': it removes Controller records, so there is no host/task
+  // model to build. Without this it fell through to parseAnsible and the run
+  // was drawn as an Ansible play with no tasks in it.
+  if (engine === 'decom') return { raw: text || '' }
   return parseAnsible(text)
 }

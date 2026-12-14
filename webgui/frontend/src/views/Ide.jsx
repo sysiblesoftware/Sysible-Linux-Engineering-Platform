@@ -1,7 +1,8 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react'
 import Editor from '@monaco-editor/react'
 import { api, getTheme } from '../api.js'
-import { Field, Modal, useErr, CopyButton } from '../ui.jsx'
+import { defaultInventoryId } from '../inventory.js'
+import { Field, Modal, useErr, CopyButton, SecretInput } from '../ui.jsx'
 import { SNIPPET_GROUPS as ANSIBLE_SNIPPETS, PLAY_GROUPS } from '../ansibleSnippets.js'
 import CollectionsInstall from '../components/CollectionsInstall.jsx'
 import { SNIPPET_GROUPS as TERRAFORM_SNIPPETS } from '../terraformSnippets.js'
@@ -996,6 +997,44 @@ function FileTarget({ value, onChange, files, placeholder }) {
   )
 }
 
+// One Ansible step, several playbooks. REPORTED against the Run pipeline dialog,
+// which needed a whole row per playbook -- engine, target, inventory, credential,
+// options -- when the only thing that differed was the filename:
+//
+//   "There should definitely be a way to run several playbooks in the same
+//    pipeline without having to this"
+//
+// Each playbook still becomes ITS OWN RUN, sharing this row's inventory,
+// credential and options. That is deliberate and was chosen over one
+// `ansible-playbook a.yml b.yml` invocation: it keeps a column in the run
+// graphic, a log, and a pass/fail per playbook, which is exactly what the
+// repeated rows gave. Only the typing goes away.
+//
+// Ansible only -- the backend expands `targets` for that engine alone, so
+// offering it for molecule would promise something that never happens.
+function PlaybookTargets({ value, onChange, files, placeholder }) {
+  const list = (Array.isArray(value) && value.length) ? value : [value || '']
+  const set = (i, v) => onChange(list.map((x, j) => (j === i ? v : x)))
+  const del = (i) => onChange(list.filter((_, j) => j !== i))
+  return (
+    <span style={{ display: 'flex', flexDirection: 'column', gap: 4, flex: '1 1 auto', minWidth: 0 }}>
+      {list.map((pb, i) => (
+        <span className="row" key={i} style={{ gap: 4 }}>
+          {list.length > 1 && <span className="faint" style={{ fontSize: 11, width: 14 }}>{i + 1}.</span>}
+          <FileTarget value={pb} onChange={(v) => set(i, v)} files={files} placeholder={placeholder} />
+          {list.length > 1 && (
+            <button type="button" className="ghost sm" title={`Remove ${pb || 'this playbook'}`}
+                    onClick={() => del(i)}>✕</button>
+          )}
+        </span>
+      ))}
+      <button type="button" className="ghost sm" style={{ alignSelf: 'flex-start' }}
+              title="Run another playbook in this step — same inventory, credential and options. Each one still becomes its own run."
+              onClick={() => onChange([...list, ''])}>＋ playbook</button>
+    </span>
+  )
+}
+
 export function RunModal({ project, currentFile, onClose, onLaunched, initial }) {
   const ini = initial || {}
   const [engine, setEngine] = useState(ini.engine || 'ansible')
@@ -1009,6 +1048,24 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
   const [becomePw, setBecomePw] = useState('')   // per-run sudo override
   const [limit, setLimit] = useState(ini.limit || '')          // --limit
   const [startAt, setStartAt] = useState(ini.start_at_task || '')  // --start-at-task
+  // THE REST OF WHAT THE BACKEND ALREADY TAKES. POST /runs has accepted tags,
+  // skip_tags, check, diff, force_handlers and verbosity for as long as
+  // build_options has validated them -- only a saved job template had fields for
+  // them, so an ad-hoc run could not select a tag it had just been taught to
+  // write (there is a `tags` building block), and could not be dry-run at all.
+  const [tags, setTags] = useState(ini.tags || '')
+  const [skipTags, setSkipTags] = useState(ini.skip_tags || '')
+  const [check, setCheck] = useState(!!ini.check)
+  const [diff, setDiff] = useState(!!ini.diff)
+  const [forceHandlers, setForceHandlers] = useState(!!ini.force_handlers)
+  const [verbosity, setVerbosity] = useState(String(ini.verbosity || 0))
+  const [idempotence, setIdempotence] = useState(!!ini.idempotence)
+  const [forks, setForks] = useState(String(ini.forks || ''))
+  const [pyInterp, setPyInterp] = useState(ini.python_interpreter || '')
+  const [bootstrapPy, setBootstrapPy] = useState(ini.bootstrap_python !== false)
+  const [optsOpen, setOptsOpen] = useState(
+    !!(ini.tags || ini.skip_tags || ini.check || ini.diff || ini.force_handlers
+       || ini.verbosity || ini.idempotence || ini.forks || ini.python_interpreter))
   const startTasks = ini.tasks || []           // task names for the start-at dropdown
   const [files, setFiles] = useState([])       // project files → target autocomplete
   // In a project that BUILDS infrastructure the thing to run is Terraform, not a
@@ -1038,7 +1095,11 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
 
   // Load inventories; also called on dropdown focus so an inventory created since
   // the modal opened (e.g. in Infrastructure) shows up without reopening.
-  const loadInvs = () => api('inventories').then((d) => { setInvs(d.inventories); setInv((cur) => cur || (d.inventories[0] ? String(d.inventories[0].id) : '')) })
+  // DEFAULT TO ONE OF THIS PROJECT'S INVENTORIES, never to whatever inventory
+  // happens to sort first across the whole installation. `api('inventories')`
+  // is unscoped on purpose -- you may deliberately target another project's
+  // hosts -- but it must not be the default, and `d.inventories[0]` was.
+  const loadInvs = () => api('inventories').then((d) => { setInvs(d.inventories); setInv((cur) => cur || defaultInventoryId(d.inventories, project.id)) })
   useEffect(() => { loadInvs() }, [])
   // Default the SSH credential to the ACCOUNT this project's VMs were built with —
   // the deploy credential set in ⚙ Access (or SLEP's managed key) — so Ansible and
@@ -1101,7 +1162,7 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
       {needsInv && (
         <Field label="Inventory">
           <select value={inv} onFocus={loadInvs} onChange={(e) => { if (e.target.value === '__new') setNewInvOpen(true); else setInv(e.target.value) }}>
-            {invs.length === 0 && <option value="">(no inventories — create one first)</option>}
+            {(invs.length === 0 || !inv) && <option value="">{invs.length === 0 ? '(no inventories — create one first)' : '(none selected)'}</option>}
             {invs.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}
             <option value="__new">＋ New inventory…</option>
           </select>
@@ -1121,10 +1182,10 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
       </Field>
       {engine === 'ansible' && (
         <Field label="Sudo (become) password — optional">
-          <input type="password" value={becomePw} autoComplete="off" onChange={(e) => setBecomePw(e.target.value)}
-                 placeholder={(creds.find((c) => String(c.id) === String(cred))?.has_become)
-                   ? 'credential already has one — leave blank to use it'
-                   : 'for become tasks on password-sudo hosts'} />
+          <SecretInput value={becomePw} onChange={(e) => setBecomePw(e.target.value)}
+                       placeholder={(creds.find((c) => String(c.id) === String(cred))?.has_become)
+                         ? 'credential already has one — leave blank to use it'
+                         : 'a password, or secrets.NAME'} />
         </Field>
       )}
       {engine === 'ansible' && (
@@ -1140,6 +1201,81 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
           </Field>
         </div>
       )}
+      {engine === 'ansible' && (
+        <details open={optsOpen} onToggle={(e) => setOptsOpen(e.currentTarget.open)}>
+          <summary style={{ cursor: 'pointer', margin: '6px 0' }}>Run options</summary>
+          <div className="row" style={{ gap: 10 }}>
+            <Field label="Only these tags (→ --tags)">
+              <input value={tags} onChange={(e) => setTags(e.target.value)} placeholder="packages,users" />
+            </Field>
+            <Field label="Skip these tags (→ --skip-tags)">
+              <input value={skipTags} onChange={(e) => setSkipTags(e.target.value)} placeholder="slow" />
+            </Field>
+            <Field label="Hosts at a time (→ --forks)">
+              <input value={forks} inputMode="numeric" placeholder="5 (Ansible's default)"
+                onChange={(e) => setForks(e.target.value)} />
+            </Field>
+            {/* Sent as an extra var, which outranks the inventory -- so this is a
+                run-level override, not a fourth place competing with the host's
+                Vars cell, Group variables and Build infrastructure. Nothing is
+                left behind when the run ends. */}
+            <div className="checkrow" style={{ alignSelf: 'end' }}>
+              <input id="opt_bootstrap" type="checkbox" checked={bootstrapPy}
+                onChange={(e) => setBootstrapPy(e.target.checked)} />
+              <label htmlFor="opt_bootstrap"
+                title={'Runs SLEP\'s bootstrap play before your playbook, so a host '
+                  + 'whose /usr/bin/python3 is too old for Ansible\'s modules '
+                  + '(openSUSE Leap ships 3.6) is prepared instead of failing at the '
+                  + 'first task. Skipped automatically when your playbook already '
+                  + 'imports or contains it.'}>Prepare interpreters first</label>
+            </div>
+            <Field label="Python on the targets (this run only)">
+              <input value={pyInterp} onChange={(e) => setPyInterp(e.target.value)}
+                placeholder="empty = let Ansible pick the newest"
+                title={'Overrides ansible_python_interpreter for this run only. '
+                  + 'Leave empty unless Ansible picks a Python too old to run its '
+                  + 'own modules. On a VM SLEP built, /usr/local/bin/python3-sysible '
+                  + 'is a symlink SLEP creates at first boot pointing at the newest '
+                  + 'python3 that image has.'} />
+            </Field>
+            <Field label="Verbosity (→ -v)">
+              <select value={verbosity} onChange={(e) => setVerbosity(e.target.value)}>
+                {['0', '1', '2', '3', '4'].map((v) => <option key={v} value={v}>{v === '0' ? 'normal' : '-' + 'v'.repeat(Number(v))}</option>)}
+              </select>
+            </Field>
+          </div>
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={check} onChange={(e) => setCheck(e.target.checked)} />
+            <span>Dry run — report what would change, change nothing (--check)</span>
+          </label>
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={diff} onChange={(e) => setDiff(e.target.checked)} />
+            <span>Show the diff for each changed file (--diff)</span>
+          </label>
+          {/* Worth its own line rather than a footnote: a handler only runs at the
+              END of a play, so a playbook that fails after notifying one leaves
+              the service un-restarted -- and the re-run does not notify again,
+              because the task is already in the desired state. */}
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={forceHandlers} onChange={(e) => setForceHandlers(e.target.checked)} />
+            <span>Run handlers even if the play fails (--force-handlers)</span>
+          </label>
+          {/* Not a flag -- a second pass after the first succeeds, which must
+              report no changes. The server refuses it together with a dry run
+              (a check run changes nothing, so a second pass proves nothing) or
+              with a start-at task (the second pass would skip the very tasks
+              whose idempotence is in question), so those are disabled here
+              rather than left to fail after the run has started. */}
+          <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={idempotence} disabled={check || !!startAt.trim()}
+              onChange={(e) => setIdempotence(e.target.checked)} />
+            <span className={check || startAt.trim() ? 'faint' : undefined}>
+              Check idempotence — run twice, and require no changes the second time
+              {check ? ' (not with a dry run)' : startAt.trim() ? ' (not with a start-at task)' : ''}
+            </span>
+          </label>
+        </details>
+      )}
       {node}
       <button className="primary" onClick={() => wrap(async () => {
         if (needsInv && !inv) throw new Error('Create and select an inventory first.')
@@ -1150,6 +1286,16 @@ export function RunModal({ project, currentFile, onClose, onLaunched, initial })
           extra_vars: extra, become_password: engine === 'ansible' ? becomePw : '',
           limit: engine === 'ansible' ? limit.trim() : '',
           start_at_task: engine === 'ansible' ? startAt.trim() : '',
+          tags: engine === 'ansible' ? tags.trim() : '',
+          skip_tags: engine === 'ansible' ? skipTags.trim() : '',
+          check: engine === 'ansible' && check,
+          diff: engine === 'ansible' && diff,
+          force_handlers: engine === 'ansible' && forceHandlers,
+          verbosity: engine === 'ansible' ? Number(verbosity) || 0 : 0,
+          idempotence: engine === 'ansible' && idempotence && !check && !startAt.trim(),
+          forks: engine === 'ansible' ? Number(forks) || 0 : 0,
+          python_interpreter: engine === 'ansible' ? pyInterp.trim() : '',
+          bootstrap_python: engine === 'ansible' ? bootstrapPy : false,
           tool: engine === 'terraform' ? tfTool : '',
         } })
         onClose(); onLaunched(d.run_id)
@@ -1266,7 +1412,8 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
     kind: st.kind, target: st.target,
     inventory_id: (st.kind === 'terraform' || isPseudo(st.kind)) ? null : (st.inventory_id ? Number(st.inventory_id) : null),
     credential_id: isPseudo(st.kind) ? null : (st.credential_id ? Number(st.credential_id) : null),
-    controller_id: st.kind === 'enroll' ? (st.controller_id ? Number(st.controller_id) : null) : null,
+    controller_id: (st.kind === 'enroll' || st.kind === 'decom') ? (st.controller_id ? Number(st.controller_id) : null) : null,
+    hosts: st.kind === 'decom' ? (st.hosts || '') : '',
     environment: st.kind === 'enroll' ? (st.environment || '') : '',
     tool: st.kind === 'terraform' ? st.tool : '',
     extra_vars: stepVars(st),
@@ -1279,14 +1426,27 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   const [files, setFiles] = useState([])   // project files → target autocomplete
   // Load inventories; re-called on dropdown focus so one created since the modal
   // opened (e.g. in Infrastructure, or built by a prior step) appears without reopening.
+  // A STEP DEFAULTS TO THIS PROJECT'S OWN INVENTORY OR TO NOTHING.
+  //
+  // This used to be `d.inventories[0]` -- the first inventory on the whole
+  // installation, sorted by name. A brand-new project's Ansible step silently
+  // adopted an unrelated project's inventory; the auto-Inventory step then saw
+  // a downstream step naming one, honoured it, and wrote the new VMs in beside
+  // eight machines from a lab that no longer existed. The run reported 8/9
+  // failed, all of them corpses.
+  //
+  // Blank is the right answer when this project has no inventory of its own:
+  // the pipeline's Inventory step creates the project's inventory and points
+  // the later steps at it (_build_infra_inventory), so an empty value here
+  // resolves correctly and a guessed one does not.
   const loadInvs = () => api('inventories').then((d) => { setInvs(d.inventories)
-    setSteps((s) => s.map((st) => ({ ...st, inventory_id: st.inventory_id || (d.inventories[0] ? String(d.inventories[0].id) : '') }))) })
+    setSteps((s) => s.map((st) => ({ ...st, inventory_id: st.inventory_id || defaultInventoryId(d.inventories, project.id) }))) })
   useEffect(() => { loadInvs() }, [])
   // Connected Controllers → the Enroll step's Controller picker. Default the first
   // enroll step to the only/first Controller so a single-Controller setup needs no pick.
   useEffect(() => { api('controllers').then((d) => {
     const cs = d.controllers || []; setControllers(cs)
-    if (cs[0]) setSteps((s) => s.map((st) => st.kind === 'enroll'
+    if (cs[0]) setSteps((s) => s.map((st) => (st.kind === 'enroll' || st.kind === 'decom')
       ? { ...st, controller_id: st.controller_id || String(cs[0].id) } : st))
     // Prefetch environments for any enroll step's controller so its picker is ready.
     for (const st of steps) if (st.kind === 'enroll') loadEnvs(st.controller_id || (cs[0] && String(cs[0].id)))
@@ -1340,10 +1500,13 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
   // nothing. Reported twice as "the save button isn't working", over a message that
   // belonged to a Run attempt several edits earlier.
   const upd = (i, patch) => { setErr(''); setSteps((s) => s.map((st, j) => (j === i ? { ...st, ...patch } : st))) }
-  const add = () => { setErr(''); setSteps((s) => [...s, blank({ inventory_id: invs[0] ? String(invs[0].id) : '' })]) }
+  const add = () => { setErr(''); setSteps((s) => [...s, blank({ inventory_id: defaultInventoryId(invs, project.id) })]) }
+  // An earlier Inventory step fills this in at run time, so "nothing selected"
+  // is a real answer here and the dropdown has to say which kind it is.
+  const invFromStep = (i) => steps.slice(0, i).some((st) => st.kind === 'inventory')
   const del = (i) => setSteps((s) => (s.length > 1 ? s.filter((_, j) => j !== i) : s))
   const move = (i, d) => setSteps((s) => { const a = [...s]; const j = i + d; if (j < 0 || j >= a.length) return a;[a[i], a[j]] = [a[j], a[i]]; return a })
-  const defTarget = (k) => (k === 'terraform' ? 'apply' : k === 'inventory' ? 'from VMs' : k === 'enroll' ? '→ Controller' : 'site.yml')
+  const defTarget = (k) => (k === 'terraform' ? 'apply' : k === 'inventory' ? 'from VMs' : k === 'enroll' ? '→ Controller' : k === 'decom' ? '← Controller' : 'site.yml')
 
   return (
     <Modal title="Run pipeline" onClose={onClose} wide>
@@ -1380,6 +1543,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
             <option value="terraform">Terraform</option>
             <option value="inventory">Inventory (from VMs)</option>
             <option value="enroll">Enroll → Controller</option>
+            <option value="decom">Decom ← Controller</option>
           </select>
           {st.kind === 'inventory'
             ? <span className="muted" style={{ flex: 1, fontSize: 12.5 }}>Reads the applied VMs into this project’s inventory, then points the Ansible steps below at it.</span>
@@ -1403,15 +1567,42 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
                   Self-enrolls each VM into this Controller environment. Place after Apply.
                 </span>
               </>)
+            : st.kind === 'decom'
+            ? (<>
+                <select value={st.controller_id || ''}
+                        onChange={(e) => upd(i, { controller_id: e.target.value })}
+                        title="Controller to remove this project's machines from"
+                        style={{ flex: '1 1 auto', minWidth: 0 }}>
+                  {controllers.length === 0 && <option value="">(no connected Controller — connect one first)</option>}
+                  {controllers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+                <input value={st.hosts || ''} onChange={(e) => upd(i, { hosts: e.target.value })}
+                       placeholder="host names (blank = this project's machines)"
+                       title="Machines to remove from the Controller, one per line or comma-separated. Leave blank to use the ones this project built — which is the only option that can reach a machine destroyed outside SLEP."
+                       style={{ flex: '1 1 auto', minWidth: 0 }} />
+                <span className="muted" style={{ width: 240, fontSize: 11 }}>
+                  Removes these from the Controller; Connect drops them when it next
+                  mirrors it, within about a minute. Place it
+                  <b> before</b> Destroy — after one the inventory is already empty, and
+                  the destroy has disenrolled what it removed.
+                </span>
+              </>)
             : (<>
                 {st.kind === 'terraform'
                   ? <select value={st.target} onChange={(e) => upd(i, { target: e.target.value })} title="Terraform runs the whole project directory, not one file -- main.tf, variables.tf and outputs.tf are read together -- so this is an action, not a file to pick. plan shows what would change and changes nothing; apply is what builds the VMs; destroy removes them." style={{ flex: '1 1 auto', minWidth: 0 }}><option>plan</option><option>apply</option><option>destroy</option></select>
-                  : <FileTarget value={st.target} onChange={(v) => upd(i, { target: v })} files={filesFor(st.kind)}
-                                placeholder={'playbook.yml'} />}
+                  : st.kind === 'ansible'
+                    ? <PlaybookTargets
+                        value={(st.targets && st.targets.length) ? st.targets : (st.target ? [st.target] : [''])}
+                        onChange={(l) => upd(i, { targets: l, target: l[0] || '' })}
+                        files={filesFor(st.kind)} placeholder={'playbook.yml'} />
+                    : <FileTarget value={st.target} onChange={(v) => upd(i, { target: v })} files={filesFor(st.kind)}
+                                  placeholder={'playbook.yml'} />}
                 {st.kind === 'terraform'
                   ? <select value={st.tool} onChange={(e) => upd(i, { tool: e.target.value })} title="Tool" style={{ width: 150 }}><option value="terraform">Terraform</option><option value="tofu">OpenTofu</option></select>
                   : <select value={st.inventory_id} onFocus={loadInvs} onChange={(e) => invChange(i, e.target.value)} title="Inventory (hosts to target)" style={{ width: 150 }}>
-                    {invs.length === 0 && <option value="">(no inventory)</option>}
+                    {(invs.length === 0 || !st.inventory_id) && <option value="">
+                      {invs.length === 0 ? '(no inventory)'
+                        : invFromStep(i) ? '(from the Inventory step)' : '(none selected)'}</option>}
                     {invs.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
                     <option value="__new">＋ New inventory…</option>
                   </select>}
@@ -1439,7 +1630,7 @@ export function PipelineModal({ project, currentFile, initialSteps, initialName,
               <div className="row" style={{ gap: 8 }}>
                 <Field label="Limit (--limit)"><input value={st.limit} onChange={(e) => upd(i, { limit: e.target.value })} placeholder="web-01, db-*" /></Field>
                 <Field label="Start at task"><input value={st.startAt} onChange={(e) => upd(i, { startAt: e.target.value })} placeholder="exact task name" /></Field>
-                <Field label="Become (sudo) password"><input type="password" value={st.becomePw} autoComplete="off" onChange={(e) => upd(i, { becomePw: e.target.value })} /></Field>
+                <Field label="Become (sudo) password"><SecretInput value={st.becomePw} onChange={(e) => upd(i, { becomePw: e.target.value })} placeholder="a password, or secrets.NAME" /></Field>
               </div>
             )}
           </div>

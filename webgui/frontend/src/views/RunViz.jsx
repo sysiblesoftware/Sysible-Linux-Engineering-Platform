@@ -1,5 +1,9 @@
 import { CopyButton } from '../ui.jsx'
-import React, { useState } from 'react'
+import React, { useState, useMemo } from 'react'
+import {
+  TF_COLOR, TF_COMP_ORDER, compKind, machinesOf, machineLabel, sharedOf,
+  isDestroy as isTeardown, runGrid, HOLLOW, ENDED_STEP, HOST_COLOR,
+} from '../fleet.js'
 
 // AAP-style run visualizations. Each takes the parsed model from runParse.js and
 // renders a live, at-a-glance picture of the run: which hosts the playbook is
@@ -35,6 +39,7 @@ export default function RunViz({ engine, model, seedHosts, status, text }) {
   if (engine === 'terraform') return <TerraformViz model={model} />
   if (engine === 'inventory') return <InventoryViz model={model} />
   if (engine === 'enroll') return <EnrollViz model={model} status={status} text={text} />
+  if (engine === 'decom') return <DecomViz model={model} />
   return <AnsibleViz model={model} seedHosts={seedHosts} status={status} text={text} />
 }
 
@@ -44,12 +49,17 @@ export default function RunViz({ engine, model, seedHosts, status, text }) {
 // that step's run, which swaps BOTH the detail viz and the log below to it — so the
 // log and steps track the stage you select. Renders nothing for a lone (non-pipeline)
 // run. `seq` is the group's runs [{id, kind, target, status}], from /pipelines/runs.
-// Geometric Shapes only (U+25xx, Unicode 1.1). The Ansible stage used
-// U+23FB POWER SYMBOL, which is Misc Technical and was added in Unicode 9.0 --
-// coverage for it is patchy, and on the reporter's machine it drew as tofu:
-// "Ansible has a malformed glyph on slep". The other three were already from
-// the near-universal block and rendered fine, which is what made it one odd
-// icon rather than four. U+25B6 reads as run/play, which is what the stage is.
+// The Ansible stage used U+23FB POWER SYMBOL, Misc Technical, Unicode 9.0 --
+// coverage is patchy and on the reporter's machine it drew as tofu: "Ansible has
+// a malformed glyph on slep". U+25B6 reads as run/play, which is what the stage
+// is, and comes from Geometric Shapes (U+25xx, Unicode 1.1), which every font
+// has.
+//
+// NOT ALL FOUR ARE FROM THAT BLOCK, despite what this comment used to claim:
+// inventory/ansible/enroll are U+25A4/25B6/25C8, but terraform is U+2B22 BLACK
+// HEXAGON -- Misc Symbols and Arrows, Unicode 5.1. Geometric Shapes has no
+// hexagon. Coverage for U+2B22 is good but not universal, and it has not been
+// reported as tofu, so it stands; if it ever is, the fix is the same move.
 const STAGE_ICON = { terraform: '⬢', inventory: '▤', ansible: '▶', enroll: '◈' }
 const STAGE_COLOR = {
   success: 'var(--ok,#63c869)', failed: 'var(--err,#e5534b)', canceled: '#7d8ca3',
@@ -103,6 +113,41 @@ function InventoryViz({ model }) {
           : <div className="muted">Reading the applied VMs into this project’s inventory…</div>}
       <div className="faint" style={{ fontSize: 12, marginTop: 10 }}>
         The Ansible steps that follow in this sequence are pointed at the inventory built here.
+      </div>
+    </div>
+  )
+}
+
+// The pipeline's 'decom' pseudo-step: take this project's machines back OUT of
+// the Controller. Like the inventory step it reaches no hosts and runs no tasks,
+// so it reads its summary out of the log rather than being drawn as an Ansible
+// play with nothing in it.
+function DecomViz({ model }) {
+  const lines = (model.raw || '').split('\n')
+  const named = lines.filter((l) => l.trim().startsWith('·')).map((l) => l.trim().slice(1).trim())
+  const removed = lines.find((l) => l.startsWith('Removed ')) || ''
+  const none = lines.find((l) => l.startsWith('Nothing recorded')) || ''
+  const failed = lines.find((l) => l.trim().startsWith('!!')) || ''
+  const notes = lines.filter((l) => l.trim().startsWith('-- SLEP:')).map((l) => l.trim())
+  return (
+    <div style={{ padding: 10 }}>
+      <div className="pane-title" style={{ marginTop: 0 }}>Decommission — remove from Controller</div>
+      {failed
+        ? <div className="pill failed" style={{ display: 'inline-block' }}>{failed.replace(/^!!\s*/, '')}</div>
+        : none
+          ? <div style={{ fontSize: 13 }}>Nothing recorded for this project — nothing to remove.</div>
+          : removed
+            ? <div style={{ fontSize: 13 }}>✓ {removed.trim()}</div>
+            : <div className="muted">Removing this project’s machines from the Controller…</div>}
+      {named.length > 0 && (
+        <div style={{ marginTop: 8, fontSize: 12.5 }}>
+          {named.map((n) => <div key={n} style={{ fontFamily: 'ui-monospace, monospace' }}>{n}</div>)}
+        </div>
+      )}
+      {notes.map((n, i) => <div key={i} className="faint" style={{ fontSize: 12, marginTop: 6 }}>{n}</div>)}
+      <div className="faint" style={{ fontSize: 12, marginTop: 10 }}>
+        A destroyed machine cannot disenrol itself. Put this before Destroy — after
+        one, the destroy has already removed what it destroyed.
       </div>
     </div>
   )
@@ -222,7 +267,6 @@ function AnsibleViz({ model, seedHosts, status, text }) {
   // unmounts the whole tree -- a blank console, not a blank diagram. The same
   // mistake below App()'s early returns is what took SLEP down after a publish;
   // this one had not fired yet only because a run has to end badly first.
-  const [zoom, setZoom] = useState(1)
   const nothingRan = !model.tasks && !model.recap && !Object.keys(model.hosts || {}).length
   if (ENDED.has(status) && nothingRan) {
     return <WhyItEnded status={status} text={text} what="any task ran" />
@@ -232,41 +276,9 @@ function AnsibleViz({ model, seedHosts, status, text }) {
   const names = Array.from(new Set([...(seedHosts || []), ...Object.keys(model.hosts)])).sort()
   const hosts = names.map((n) => ({ name: n, ...(model.hosts[n] || { ok: 0, changed: 0, failed: 0, skipped: 0, unreachable: 0, last: 'pending' }) }))
   const recap = model.recap
-  const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
 
   return (
     <div className="viz">
-      {/* The flow "panel": a header with the task-progress dots + play/task
-          heading, over the server-reaches-hosts diagram. */}
-      <div className="viz-flow-box">
-        <div className="flow-head">
-          <div className="flow-title">
-            <span className="faint">{model.currentPlay ? `PLAY · ${model.currentPlay}` : 'Ansible'}</span>
-            <b>{model.currentTask ? model.currentTask
-              : recap ? 'Play recap'
-                : ENDED.has(status) ? (status === 'canceled' ? 'Canceled' : 'Stopped')
-                  : 'Starting…'}</b>
-          </div>
-          <div className="spacer" />
-          <div className="zoom-ctl">
-            <button className="ghost sm" title="Zoom out" onClick={() => nudge(-0.2)}>−</button>
-            <button className="ghost sm" title="Reset zoom" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
-            <button className="ghost sm" title="Zoom in" onClick={() => nudge(0.2)}>+</button>
-          </div>
-          <span className="faint" style={{ fontSize: 12 }}>{hosts.length} host(s) · {model.tasks} task(s)</span>
-        </div>
-        <div className="flow-legend faint">
-          <span><i style={{ background: STATUS_COLOR.ok }} />ok</span>
-          <span><i style={{ background: STATUS_COLOR.changed }} />changed</span>
-          <span><i style={{ background: STATUS_COLOR.failed }} />failed</span>
-          <span><i style={{ background: STATUS_COLOR.unreachable }} />unreachable</span>
-          <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.notrun}` }} />didn’t run</span>
-        </div>
-        <div className="flow-resize">
-          <HostReachFlow hosts={hosts} tasks={model.tasks} hostTasks={model.hostTasks || {}} taskList={model.taskList || []} done={!!recap} zoom={zoom} />
-        </div>
-      </div>
-
       <div className="viz-grid">
         {hosts.map((h) => (
           <div key={h.name} className="viz-host" style={{ borderLeft: `3px solid ${STATUS_COLOR[h.last] || STATUS_COLOR.pending}` }}>
@@ -286,116 +298,10 @@ function AnsibleViz({ model, seedHosts, status, text }) {
     </div>
   )
 }
-
-// The SLEP server reaching each host, and — per host — a row of task dots (one
-// per task in the play) so you can see which task failed on which host, then the
-// full hostname. Green ok · amber changed · red failed · purple unreachable ·
-// dim pending. Hover a dot for "task: status".
-// Colour of a track segment by the outcome of the task it leaves: green when the
-// task completed and the flow continued, red on failure, purple unreachable,
-// else a dim track (pending / not run).
 const segColor = (st) => (st === 'ok' || st === 'changed') ? STATUS_COLOR.ok
   : st === 'failed' ? STATUS_COLOR.failed
     : st === 'unreachable' ? STATUS_COLOR.unreachable
       : 'var(--line-strong)'
-
-function HostReachFlow({ hosts, tasks, hostTasks, taskList, done, zoom = 1 }) {
-  const n = hosts.length
-  const nTasks = Math.max(1, tasks || 0)
-  // Scale down for big playbooks: tighter dots/rows, and drop the angled column
-  // headers once they'd overlap (tooltips still name each dot). Everything stays
-  // inside the pane's scroll, so hundreds of tasks/hosts just scroll.
-  const dense = nTasks > 18
-  const dotGap = nTasks > 60 ? 8 : nTasks > 30 ? 11 : dense ? 15 : 22
-  const dotR = nTasks > 60 ? 2.6 : nTasks > 30 ? 3.2 : 4.5
-  const rowH = n > 40 ? 15 : n > 20 ? 20 : 26
-  const maxLabel = 26
-  const trunc = (s) => (s.length > maxLabel ? s.slice(0, maxLabel - 1) + '…' : s)
-  // Header height must fit the angled (-40°) labels so their tops aren't clipped:
-  // rise ≈ sin(40°)·labelWidth. Size it from the longest visible label.
-  const longest = (tasks > 0 && !dense)
-    ? Math.min(maxLabel, Math.max(6, ...Array.from({ length: nTasks }, (_, i) => (taskList[i]?.name || '').length)))
-    : 0
-  const headerH = (tasks > 0 && !dense) ? Math.round(20 + longest * 4.2) : 10
-  const bodyH = Math.max(84, n * rowH + 18)
-  const H = headerH + bodyH
-  const cx = 46, cy = headerH + bodyH / 2, ex = 150   // ex = where the fan lines end
-  const dotsX = ex + 20
-  const lastDotX = dotsX + (nTasks - 1) * dotGap
-  const nameX = lastDotX + 16
-  const W = nameX + 160 + Math.round(longest * 3)   // room for the rightmost angled label
-  const step = n > 1 ? (bodyH - 26) / (n - 1) : 0
-  const rowY = (i) => n > 1 ? headerH + 13 + i * step : cy
-  return (
-    <div style={{ overflow: 'auto', height: '100%' }}>
-      <svg className="viz-flow" width={Math.round(W * zoom)} height={Math.round(H * zoom)} viewBox={`0 0 ${W} ${H}`}>
-        {/* Task column headers (angled) + faint guide line down each column.
-            Hidden when there are too many tasks to label without overlap. */}
-        {tasks > 0 && !dense && Array.from({ length: nTasks }).map((_, ti) => {
-          const x = dotsX + ti * dotGap
-          return (
-            <g key={'h' + ti}>
-              <line x1={x} y1={headerH - 6} x2={x} y2={H - 8} stroke="var(--line)" strokeOpacity="0.5" strokeWidth="1" />
-              <text x={x} y={headerH - 10} fontSize="10.5" fill="var(--muted)" textAnchor="start"
-                transform={`rotate(-40 ${x} ${headerH - 10})`}>{trunc(taskList[ti]?.name || 'task ' + (ti + 1))}
-                <title>{taskList[ti]?.name || 'task ' + (ti + 1)}</title>
-              </text>
-            </g>
-          )
-        })}
-        {dense && <text x={dotsX} y={8} fontSize="10.5" fill="var(--faint)">{nTasks} tasks — hover a dot for its name</text>}
-        {hosts.map((h, i) => {
-          const y = rowY(i)
-          const col = STATUS_COLOR[h.last] || STATUS_COLOR.pending
-          const reached = h.last !== 'pending'
-          const statuses = hostTasks[h.name] || []
-          // Effective status per task: after a host fails/becomes unreachable
-          // (or once the run has ended), tasks it never reached are 'notrun'.
-          let stopped = false
-          const eff = Array.from({ length: nTasks }).map((_, ti) => {
-            const st = statuses[ti]
-            if (st) { if (st === 'failed' || st === 'unreachable') stopped = true; return st }
-            return (stopped || done) ? 'notrun' : 'pending'
-          })
-          return (
-            <g key={h.name}>
-              {/* server → host fan line, coloured by whether the first task passed */}
-              <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${ex - 6} ${y}`}
-                fill="none" stroke={reached ? segColor(eff[0]) : col} strokeWidth={reached ? 1.8 : 1} strokeOpacity={reached ? 0.85 : 0.22} />
-              <circle cx={ex} cy={y} r={4} fill={col} fillOpacity={reached ? 1 : 0.3} />
-              {/* each track segment reflects the task it LEAVES: green if that task
-                  completed and the flow continued, red on failure. */}
-              {eff.map((st, ti) => {
-                const x2 = dotsX + ti * dotGap
-                const x1 = ti === 0 ? ex : dotsX + (ti - 1) * dotGap
-                return <line key={'seg' + ti} x1={x1} y1={y} x2={x2} y2={y}
-                  stroke={segColor(ti === 0 ? eff[0] : eff[ti - 1])} strokeWidth="2"
-                  strokeOpacity={eff[ti === 0 ? 0 : ti - 1] === 'pending' || eff[ti === 0 ? 0 : ti - 1] === 'notrun' ? 0.35 : 0.85} />
-              })}
-              {eff.map((st, ti) => {
-                const ran = st !== 'pending' && st !== 'notrun'
-                const c = STATUS_COLOR[st] || STATUS_COLOR.pending
-                // 'notrun' shows as a hollow purple ring; ran = solid; pending = dim.
-                return (
-                  <circle key={ti} cx={dotsX + ti * dotGap} cy={y} r={dotR}
-                    fill={st === 'notrun' ? 'none' : c} fillOpacity={ran ? 1 : (st === 'pending' ? 0.3 : 1)}
-                    stroke={st === 'notrun' ? STATUS_COLOR.notrun : 'var(--bg)'} strokeWidth={st === 'notrun' ? 1.8 : 1.5}>
-                    <title>{`${h.name} · ${taskList[ti]?.name || 'task ' + (ti + 1)}: ${st}`}</title>
-                  </circle>
-                )
-              })}
-              <text x={nameX} y={y + 3.5} fontSize="12" fill="var(--text)" className="mono">{h.name}</text>
-            </g>
-          )
-        })}
-        <ServerIcon cx={cx} cy={cy} />
-      </svg>
-    </div>
-  )
-}
-
-// The source node: a SLEP server (a small rack with unit slots + status LEDs)
-// instead of a generic play triangle — this is the SLEP box reaching the fleet.
 function ServerIcon({ cx, cy }) {
   const w = 26, h = 30, x = cx - w / 2, y = cy - h / 2
   const green = 'var(--green-bright, #63c869)'
@@ -424,61 +330,31 @@ function ServerIcon({ cx, cy }) {
 // a SLEP → machines flow up top, then a card per machine with its components' live
 // status + elapsed. Resources with no index (networks, resource groups) are shown
 // as shared infrastructure.
-const TF_STATUS_COLOR = { complete: 'var(--ok,#63c869)', 'in-progress': 'var(--warn,#e0a83b)', planned: '#7d8ca3', error: 'var(--err,#e5534b)' }
-
-// Friendly component label from a resource address.
-function compKind(addr) {
-  const type = (addr.split('.')[0] || '').toLowerCase()
-  if (type.includes('domain') || type.includes('instance') || type.includes('droplet') || (type.includes('virtual_machine') && !type.includes('interface'))) return 'machine'
-  if (type.includes('cloudinit') || type.includes('cloud_init')) return 'cloud-init'
-  if (type.includes('volume') || type.includes('disk')) return 'disk'
-  if (type.includes('network_interface') || type.includes('_nic')) return 'NIC'
-  if (type.includes('public_ip')) return 'public IP'
-  if (type.includes('network') || type.includes('subnet') || type.includes('vnet')) return 'network'
-  if (type.includes('resource_group')) return 'resource group'
-  return type.replace(/^[a-z]+_/, '').replace(/_/g, ' ')
-}
-const aggStatus = (rs) => rs.some((r) => r.status === 'error') ? 'error'
-  : rs.every((r) => r.status === 'complete') ? 'complete'
-    : rs.some((r) => r.status === 'in-progress') ? 'in-progress' : 'planned'
+// The colour table, the machine grouping and the component labels moved to
+// fleet.js when the fan-out became one graph for the whole run: the shared graph
+// needs them too, and there they are a pure module node can drive, which is how
+// they are tested (tests/test_one_graph_for_the_whole_run.py).
+const TF_STATUS_COLOR = TF_COLOR
 
 function TerraformViz({ model }) {
   const sum = model.applied || model.plan
   // Is this a destroy? (all-destroy actions, or a plan that only destroys.) Drives
   // the wording so a teardown reads "Destroying…/Destroyed/destroyed" — not "created".
-  const acts = Object.values(model.resources).map((r) => r.action)
-  const isDestroy = (acts.length > 0 && acts.includes('destroy') && !acts.includes('create') && !acts.includes('update'))
-    || (!!model.plan && model.plan.add === 0 && model.plan.change === 0 && model.plan.destroy > 0)
+  const isDestroy = isTeardown(model)
   const anyBusy = Object.values(model.resources).some((r) => r.status !== 'planned')
   const label = isDestroy
     ? (model.applied ? 'Destroyed' : model.errored ? 'Error' : model.plan ? (anyBusy ? 'Destroying…' : 'Planned') : 'Working…')
     : (model.applied ? 'Applied' : model.errored ? 'Error' : model.plan ? (anyBusy ? 'Applying…' : 'Planned') : 'Working…')
 
-  // Group resources into machines. A resource address is <type>.<role>[_<group>][N];
-  // key by the optional GROUP slug + index so multiple VM groups (vm_ubuntu[0] and
-  // vm_arch[0]) stay separate machines instead of collapsing on the shared index [0].
-  // The rest (base volumes, networks) is shared infrastructure.
-  const machines = {}, loose = []
-  for (const [addr, r] of Object.entries(model.resources)) {
-    const m = addr.match(/\.[a-z0-9]+(?:_([a-z0-9_-]+))?\[(\d+)\]\s*$/i)
-    if (m) {
-      const group = m[1] || '', idx = Number(m[2])
-      const k = group ? `${group}#${idx}` : String(idx)
-      ;(machines[k] || (machines[k] = { key: k, group, idx, comps: [] })).comps.push({ addr, kind: compKind(addr), ...r })
-    } else loose.push({ addr, kind: compKind(addr), ...r })
-  }
-  const mlist = Object.values(machines)
-    .sort((a, b) => (a.group || '').localeCompare(b.group || '') || a.idx - b.idx)
-    // Prefer the real VM name (the domain resource's `name = "…"`, e.g. prod-web-1)
-    // over a generic label; fall back to any named component, then group + index.
-    .map((m) => ({
-      ...m,
-      status: aggStatus(m.comps),
-      name: (m.comps.find((c) => c.kind === 'machine') || {}).name
-        || (m.comps.find((c) => c.name) || {}).name || '',
-    }))
-  const mlabel = (m) => m.name || (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${m.idx + 1}`)
-  const compOrder = { disk: 0, 'cloud-init': 1, NIC: 2, machine: 3 }
+  // The machines, grouped by fleet.js so the shared graph above and this grid
+  // below can never disagree about what a machine is or what it is called.
+  const mlist = machinesOf(model)
+  const shared = sharedOf(model)
+  const mlabel = machineLabel
+  // The SAME order the grid above uses. This was a second copy of that object,
+  // so the columns and these cards were free to disagree about what happens
+  // first -- and when the order was wrong, it was wrong in two places.
+  const compOrder = TF_COMP_ORDER
   const sortComps = (cs) => [...cs].sort((a, b) => (compOrder[a.kind] ?? 5) - (compOrder[b.kind] ?? 5))
 
   return (
@@ -500,18 +376,6 @@ function TerraformViz({ model }) {
         ? <div className="muted" style={{ padding: 8 }}>Planning… no resource changes detected yet.</div>
         : (
           <>
-            {mlist.length > 0 && (
-              <div className="viz-flow-box">
-                <div className="flow-legend faint">
-                  <span><i style={{ background: TF_STATUS_COLOR.complete }} />{isDestroy ? 'destroyed' : 'created'}</span>
-                  <span><i style={{ background: TF_STATUS_COLOR['in-progress'] }} />{isDestroy ? 'destroying' : 'building'}</span>
-                  <span><i style={{ background: TF_STATUS_COLOR.planned }} />planned</span>
-                  <span><i style={{ background: TF_STATUS_COLOR.error }} />error</span>
-                </div>
-                <div className="flow-resize"><MachineFlow machines={mlist} isDestroy={isDestroy} mlabel={mlabel} /></div>
-              </div>
-            )}
-
             <div className="viz-grid">
               {mlist.map((m) => {
                 const col = TF_STATUS_COLOR[m.status]
@@ -543,11 +407,11 @@ function TerraformViz({ model }) {
               })}
             </div>
 
-            {loose.length > 0 && (
+            {shared.length > 0 && (
               <>
                 <div className="pane-title" style={{ marginTop: 10 }}>Shared infrastructure</div>
                 <div className="viz-grid">
-                  {loose.map((r) => (
+                  {shared.map((r) => (
                     <div key={r.addr} className="viz-host" style={{ borderLeft: `3px solid ${TF_STATUS_COLOR[r.status]}` }}>
                       <div className="row" style={{ justifyContent: 'space-between' }}>
                         <b className="mono" style={{ fontSize: 12 }}>{r.kind}</b>
@@ -564,48 +428,322 @@ function TerraformViz({ model }) {
     </div>
   )
 }
+export function RunGrid({ stages, seedHosts = [], selectedStep = '', selectedIndex = -1, status = '' }) {
+  const [zoom, setZoom] = useState(1)
+  const nudge = (d) => setZoom((z) => Math.min(3, Math.max(0.5, Math.round((z + d) * 10) / 10)))
+  const grid = useMemo(() => runGrid(stages, seedHosts), [stages, seedHosts])
+  const { cols, rows } = grid
+  // ONLY when there is no pipeline at all. NOT when there are no machines yet.
+  //
+  // `rows` comes from the machines, and for the first seconds of a run there are
+  // none: Terraform has not printed a resource name the parser can read, and
+  // seedHosts arrives from a separate inventory fetch that a terraform-first run
+  // may not even have an inventory_id for. Returning null on an empty fleet meant
+  // the whole graphic was absent for about ten seconds after launch and then
+  // appeared -- reported as "the graphic is not showing up for about 10 seconds
+  // into the run".
+  //
+  // The run's SHAPE is known the moment it is launched, so draw it immediately:
+  // the step columns are real from the first render and the machines fill in
+  // underneath as they are created. An empty fleet is a state to show, not a
+  // reason to show nothing.
+  if (!cols.length) return null
+  const waiting = rows.length === 0
 
-// SLEP → machines: the box fanning out to each machine being built, coloured by
-// status (green created · amber building · dim planned · red error), with a live
-// elapsed on whatever's still building — the Terraform analogue of the Ansible
-// host-reach flow.
-function MachineFlow({ machines, isDestroy = false, mlabel = (m) => (m.group ? `${m.group} #${m.idx + 1}` : `Machine ${(m.idx || 0) + 1}`) }) {
-  const n = machines.length
-  const rowH = n > 12 ? 22 : 30
-  const H = Math.max(90, n * rowH + 16)
-  const cx = 40, cy = H / 2, ex = 150, nodeX = ex, nameX = ex + 16
-  const step = n > 1 ? (H - 30) / (n - 1) : 0
-  const rowY = (i) => (n > 1 ? 15 + i * step : cy)
-  const W = 460
+  // Every row is a machine again -- base images are reported on the machines
+  // waiting for them, not as rows of their own.
+  const n = rows.length
+  const m = cols.length
+  // A label rotated to vertical occupies its FONT HEIGHT horizontally, not its
+  // length -- so it fits columns an angled label could not, and the cutoff that
+  // hid every label past 18 columns was measuring the wrong thing. A run with
+  // two Terraform steps and eleven tasks is 19 columns and used to go blank.
+  const dense = m > 60
+  const labelPx = m > 30 ? 9 : 10.5
+  const dotGap = m > 60 ? 8 : m > 30 ? 11 : dense ? 15 : 24
+  const dotR = m > 60 ? 2.6 : m > 30 ? 3.2 : 4.5
+  const rowH = n > 40 ? 15 : n > 20 ? 20 : 26
+  const maxLabel = 26
+  const trunc = (s) => (s.length > maxLabel ? s.slice(0, maxLabel - 1) + '…' : s)
+  const longest = dense ? 0
+    : Math.min(maxLabel, Math.max(6, ...cols.map((c) => c.label.length)))
+  // Two header bands: the angled per-column labels, and above them the STEP
+  // names spanning their own columns -- without that band a reader cannot tell
+  // where Terraform stops and Ansible starts.
+  const groupH = 18
+  // Vertical labels stand as tall as they are long: ~5.9px per character at
+  // 10.5px, plus a little air under the step band. At -40 this was longest*4.2,
+  // which is the height of a label leaning over, not of one standing up.
+  const headerH = (dense ? 10 : Math.round(16 + longest * (labelPx * 0.56))) + groupH
+  const bodyH = Math.max(84, (n || 1) * rowH + 18)
+  const H = headerH + bodyH
+  const cx = 46, cy = headerH + bodyH / 2, ex = 150
+  const dotsX = ex + 20
+  const lastDotX = dotsX + (m - 1) * dotGap
+  const nameX = lastDotX + 16
+  const W = nameX + 160 + Math.round(longest * 3)
+  const step = n > 1 ? (bodyH - 26) / (n - 1) : 0
+  const rowY = (i) => (n > 1 ? headerH + 13 + i * step : cy)
+  const colX = (j) => dotsX + j * dotGap
+
+  // Where each step's columns begin and end, for the band and the dividers.
+  const groups = []
+  cols.forEach((c, j) => {
+    const last = groups[groups.length - 1]
+    if (last && last.group === c.group && last.stageIndex === c.stageIndex) last.end = j
+    else groups.push({ group: c.group, stageIndex: c.stageIndex, start: j, end: j })
+  })
+  // A PIPELINE CAN RUN THE SAME ENGINE TWICE, and a run that builds then
+  // rebuilds has two steps both called "Terraform" over two identical sets of
+  // columns. Numbering them is the difference between "which Terraform is
+  // this" and a graphic you cannot read. Only names that actually repeat are
+  // numbered, so the common one-of-each run is left alone.
+  const seen = {}
+  groups.forEach((g) => { seen[g.group] = (seen[g.group] || 0) + 1 })
+  const nth = {}
+  groups.forEach((g) => {
+    if (seen[g.group] > 1) {
+      nth[g.group] = (nth[g.group] || 0) + 1
+      g.title = `${g.group} ${nth[g.group]}`
+    } else g.title = g.group
+  })
+  // DOES THIS STEP'S NAME APPEAR ANYWHERE ELSE? A one-column step used to be
+  // left to its own angled column label, which is right for Inventory and
+  // Enroll -- that label IS the step's name. It is wrong for Ansible, whose
+  // columns are TASK names: a step with one task parsed so far drew a column
+  // reading "Find a usable Python, ins…" and nothing on the graphic said
+  // "Ansible" at all. Reported as "there's nothing for ansible yet" when the
+  // step had in fact already run a task on six machines.
+  groups.forEach((g) => {
+    g.wants = g.end > g.start || dense || (cols[g.start] || {}).label !== g.group
+  })
+  // ROOM TO SAY IT. A one-column band is ~24px, which truncates "Ansible" to
+  // "Ans…". But a neighbour that draws no band label leaves its own strip of
+  // the title row empty, so this band may use it. Bounded by the NEAREST
+  // labelled neighbour on each side, and taken symmetrically because the title
+  // is centre-anchored -- so a band can never reach over one that is drawn.
+  const labelled = groups.filter((g) => g.wants)
+  labelled.forEach((g, i) => {
+    const prev = labelled[i - 1], next = labelled[i + 1]
+    const leftFree = prev ? (g.start - prev.end - 1) * dotGap : g.start * dotGap
+    const rightFree = next ? (next.start - g.end - 1) * dotGap
+      : (cols.length - 1 - g.end) * dotGap
+    g.room = (colX(g.end) - colX(g.start)) + dotGap + 2 * Math.max(0, Math.min(leftFree, rightFree))
+  })
+
+  // WHAT IS RUNNING, IN WORDS. The dots say it per host; nothing said it once,
+  // and "I'm not sure what step it's on" is what the graphic was for.
+  let nowAt = null
+  for (let j = 0; j < cols.length && !nowAt; j++) {
+    const n = rows.filter((r) => r.cells[j] && r.cells[j].busy).length
+    if (n) {
+      const g = groups.find((x) => j >= x.start && j <= x.end)
+      nowAt = { label: cols[j].label, group: (g && g.title) || cols[j].group, n }
+    }
+  }
+
   return (
-    <div style={{ overflow: 'auto', height: '100%' }}>
-      <svg className="viz-flow" width={W} height={H} viewBox={`0 0 ${W} ${H}`}>
-        {machines.map((m, i) => {
-          const y = rowY(i)
-          const col = TF_STATUS_COLOR[m.status]
-          const active = m.status !== 'planned'
-          const busy = m.comps.find((c) => c.status === 'in-progress')
-          const done = m.comps.filter((c) => c.status === 'complete').length
-          return (
-            <g key={m.key}>
-              <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${nodeX - 8} ${y}`}
-                fill="none" stroke={col} strokeWidth={active ? 1.9 : 1} strokeOpacity={active ? 0.85 : 0.25} />
-              {m.status === 'in-progress'
-                ? <circle cx={nodeX} cy={y} r={5.5} fill="none" stroke={col} strokeWidth="2" className="pulse" />
-                : <circle cx={nodeX} cy={y} r={5} fill={col} fillOpacity={active ? 1 : 0.3} />}
-              <text x={nameX} y={y - 2} fontSize="12" fill="var(--text)" className="mono">{mlabel(m)}</text>
-              <text x={nameX} y={y + 11} fontSize="10.5" fill="var(--muted)">
-                {m.status === 'complete' ? (isDestroy ? 'destroyed' : 'created')
-                  : m.status === 'error' ? 'error'
-                    : busy ? `${isDestroy ? 'destroying' : 'building'} ${busy.kind}${busy.elapsed ? ' · ' + busy.elapsed : ''} (${done}/${m.comps.length})`
-                      : 'planned'}
-              </text>
-            </g>
-          )
-        })}
-        <ServerIcon cx={cx} cy={cy} />
-      </svg>
+    <div className="viz">
+      <div className="viz-flow-box">
+        <div className="flow-head">
+          <div className="flow-title">
+            <span className="faint">RUN</span>
+            <b>{waiting ? `${groups.length} step(s)`
+              : `${n} machine(s) · ${groups.length} step(s)`}</b>
+            {nowAt && (
+              <span className="flow-now" title={`${nowAt.n} machine(s) in this step right now`}>
+                <i /> {nowAt.group} › {nowAt.label}
+              </span>
+            )}
+          </div>
+          <div className="spacer" />
+          <div className="zoom-ctl">
+            <button className="ghost sm" title="Zoom out" onClick={() => nudge(-0.2)}>&minus;</button>
+            <button className="ghost sm" title="Reset zoom" onClick={() => setZoom(1)}>{Math.round(zoom * 100)}%</button>
+            <button className="ghost sm" title="Zoom in" onClick={() => nudge(0.2)}>+</button>
+          </div>
+        </div>
+        <div className="flow-legend faint">
+          <span><i style={{ background: STATUS_COLOR.ok }} />done</span>
+          <span><i style={{ background: STATUS_COLOR.changed }} />changed</span>
+          <span><i className="ring" style={{ borderColor: STATUS_COLOR.changed }} />running now</span>
+          <span><i style={{ background: STATUS_COLOR.failed }} />failed</span>
+          <span><i style={{ background: STATUS_COLOR.unreachable }} />unreachable</span>
+          <span><i style={{ background: '#7d8ca3' }} />not yet</span>
+          <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.ok}` }} />no change</span>
+          <span><i style={{ background: 'transparent', border: `2px solid ${STATUS_COLOR.notrun}` }} />didn&rsquo;t run</span>
+          {/* The hollow grey dot had no entry at all, and it is exactly the one
+              that prompts the question: a destroy of a group whose VMs were
+              never built shows it on every column but cloud-init. */}
+          <span><i style={{ background: 'transparent', border: `2px solid ${HOST_COLOR.absent}` }} />not part of this machine</span>
+          <span className="faint">&mdash; hover a dot for the step&rsquo;s own word</span>
+        </div>
+        <div className="flow-resize flow-fit">
+          <div style={{ overflow: 'auto', height: '100%' }}>
+            <svg className="viz-flow fleet-svg" width={Math.round(W * zoom)} height={Math.round(H * zoom)}
+                 viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="xMinYMid meet">
+              {/* step band: name + extent, and a divider before each step after the first */}
+              {groups.map((g, gi) => {
+                const x0 = colX(g.start), x1 = colX(g.end)
+                // BY INDEX. Matching on the name lit up BOTH Terraform steps
+                // of a two-Terraform run at once, so the one marker that says
+                // "you are looking at this step" could not point at one.
+                const on = selectedIndex >= 0
+                  ? g.stageIndex === selectedIndex
+                  : (selectedStep && g.group === selectedStep)
+                return (
+                  <g key={'g' + gi}>
+                    {gi > 0 && (
+                      <line x1={x0 - dotGap / 2} y1={groupH - 4} x2={x0 - dotGap / 2} y2={H - 8}
+                            stroke="var(--line-strong)" strokeOpacity="0.55" strokeWidth="1" />
+                    )}
+                    {/* A RULE, NOT A WASH. The selected step is marked by a bright
+                        bar over its columns -- which reads as deliberate at any
+                        zoom and over any background -- instead of a translucent
+                        slab across the whole plot, which looked like the graphic
+                        had discoloured and dimmed the labels drawn inside it. */}
+                    {on && (
+                      <rect x={x0 - dotGap / 2} y={groupH - 3} width={(x1 - x0) + dotGap}
+                            height={2.5} rx={1.25} fill="var(--accent)" />
+                    )}
+                    {/* A step gets a band label unless its own column already
+                        says the same word -- see g.wants. Printing both put
+                        "Terraform" and "Inventory" on top of each other 24px
+                        apart, but suppressing it by column COUNT hid the name
+                        of every Ansible step with one task parsed. */}
+                    {g.wants && (() => {
+                      // SHRINK, THEN TRUNCATE. Numbering a repeated step made
+                      // these titles wider than the columns they sit over, and
+                      // two neighbouring ones overlapped into "TerraformTerraform 2".
+                      // The full name is always on the tooltip.
+                      const room = g.room
+                      const fs = room < g.title.length * 5.9 ? 9 : 10.5
+                      const fit = Math.max(3, Math.floor(room / (fs * 0.56)))
+                      const shown = g.title.length > fit
+                        ? g.title.slice(0, fit - 1) + '\u2026' : g.title
+                      return (
+                        <text x={(x0 + x1) / 2} y={12} fontSize={fs} textAnchor="middle"
+                              fill={on ? 'var(--accent)' : 'var(--muted)'}
+                              fontWeight={on ? 700 : 500}>{shown}
+                          <title>{g.title}</title>
+                        </text>
+                      )
+                    })()}
+                  </g>
+                )
+              })}
+              {/* per-column labels, angled, unless there are too many to read */}
+              {!dense && cols.map((c, j) => (
+                <g key={'h' + j}>
+                  <line x1={colX(j)} y1={headerH - 6} x2={colX(j)} y2={H - 8}
+                        stroke="var(--line)" strokeOpacity="0.5" strokeWidth="1" />
+                  {/* STRAIGHT UP, anchored at the end, so a label sits exactly
+                      over the column it names and drifts sideways by nothing.
+                      At -40 it began at its column and ran up and to the RIGHT,
+                      so the words sat over the NEXT column's dots -- reported
+                      as "the graphic doesn't line up with the steps". Ending
+                      the text on its column instead just moved the drift to the
+                      left, where a long task name reaches into the machine
+                      node. Any angle but vertical trades one ambiguity for
+                      another; at -90 there is no horizontal component to get
+                      wrong. */}
+                  {/* anchor START with rotate(-90): the text runs UP from the
+                      column. With anchor END the same rotation sends it DOWN,
+                      straight over the dots. */}
+                  <text x={colX(j)} y={headerH - 8} fontSize={labelPx} textAnchor="start"
+                        fill={c.kind === 'stage'
+                          ? ((selectedIndex >= 0 ? c.stageIndex === selectedIndex
+                              : selectedStep === c.group)
+                             ? 'var(--accent)' : 'var(--text)')
+                          : 'var(--muted)'}
+                        fontWeight={c.kind === 'stage' ? 600 : 400}
+                        transform={`rotate(-90 ${colX(j)} ${headerH - 8})`}>{trunc(c.label)}
+                    <title>{`${c.group} · ${c.label}`}</title>
+                  </text>
+                </g>
+              ))}
+              {dense && <text x={dotsX} y={groupH + 8} fontSize="10.5" fill="var(--faint)">{m} columns &mdash; hover a dot for its step and name</text>}
+              <g>
+                <rect x={cx - 15} y={cy - 14} width={30} height={28} rx={6}
+                      fill="none" stroke="var(--ok,#63c869)" strokeWidth="1.6" />
+                {[0, 1, 2].map((k) => (
+                  <g key={k}>
+                    <rect x={cx - 9} y={cy - 9 + k * 7} width={18} height={4} rx={1.4} fill="var(--ok,#63c869)" fillOpacity="0.75" />
+                  </g>
+                ))}
+              </g>
+              {waiting && (
+                // Sits WHERE THE FIRST MACHINE WOULD: x=ex is the machine node's own
+                // x and cy is the server icon's own y, so it reads as "the machines
+                // belong here" instead of floating above and right of everything.
+                //
+                // var(--muted) and a literal fallback, NOT var(--text-faint): that
+                // variable does not exist. An unknown var() with no fallback makes
+                // SVG fill revert to its INITIAL value, which is black -- legible on
+                // the light theme and all but invisible on the dark one, which is
+                // exactly how it was reported.
+                <text x={ex} y={cy} dominantBaseline="middle" fontSize="12"
+                      fill="var(--muted,#9aa7bd)">
+                  {ENDED_STEP.has(status)
+                    ? 'no machines in this run'
+                    : 'waiting for the first machine\u2026'}
+                </text>
+              )}
+              {rows.map((r, i) => {
+                const y = rowY(i)
+                const first = r.cells[0]
+                return (
+                  <g key={r.name}>
+                    <path d={`M ${cx + 15} ${cy} C ${(cx + ex) / 2} ${cy}, ${(cx + ex) / 2} ${y}, ${ex - 6} ${y}`}
+                          fill="none" stroke={first.color} strokeWidth="1.8" strokeOpacity="0.8" />
+                    <circle cx={ex} cy={y} r={4} fill={first.color} />
+                    {r.cells.map((cell, j) => {
+                      if (j === 0) return null
+                      const prev = r.cells[j - 1]
+                      return (
+                        <line key={'s' + j} x1={colX(j - 1)} y1={y} x2={colX(j)} y2={y}
+                              stroke={segColor(prev.status)} strokeWidth="1.8" strokeOpacity="0.8" />
+                      )
+                    })}
+                    {/* RUNNING NOW. `busy` has been computed per cell for as
+                        long as fleet.js has existed and was never drawn, so a
+                        step in progress and a step that finished having changed
+                        something were the same amber dot -- which is what made
+                        the graphic unreadable while a run was live. A pulsing
+                        ring, because colour alone was already spent. */}
+                    {r.cells.map((cell, j) => (cell.busy ? (
+                      <circle key={'b' + j} cx={colX(j)} cy={y} r={dotR + 2}
+                              fill="none" stroke={cell.color} strokeWidth="1.5">
+                        <animate attributeName="r" dur="1.4s" repeatCount="indefinite"
+                                 values={`${dotR + 1.5};${dotR + 5};${dotR + 1.5}`} />
+                        <animate attributeName="stroke-opacity" dur="1.4s"
+                                 repeatCount="indefinite" values="0.95;0.1;0.95" />
+                      </circle>
+                    ) : null))}
+                    {r.cells.map((cell, j) => (
+                      <circle key={'c' + j} cx={colX(j)} cy={y} r={dotR}
+                              fill={HOLLOW.has(cell.status) ? 'transparent' : cell.color}
+                              stroke={HOLLOW.has(cell.status) ? cell.color : 'none'}
+                              strokeWidth={HOLLOW.has(cell.status) ? 2 : 0}>
+                        {/* One template string, not several children: React logs a
+                            dev warning for a multi-child <title> and asks for exactly
+                            this form. A real browser renders both forms correctly
+                            (checked, React 18.3.1), so the tooltip was never broken --
+                            this is to keep the dev console quiet. */}
+                        <title>{`${cell.step} · ${cell.label}: ${cell.word}`
+                          + (cell.busy ? ' — running now' : '')
+                          + (cell.detail ? ` (${cell.detail})` : '')}</title>
+                      </circle>
+                    ))}
+                    <text x={nameX} y={y + 4} fontSize="12.5" fill="var(--text)"
+                          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace">{r.name}</text>
+                  </g>
+                )
+              })}
+            </svg>
+          </div>
+        </div>
+      </div>
     </div>
   )
 }
-

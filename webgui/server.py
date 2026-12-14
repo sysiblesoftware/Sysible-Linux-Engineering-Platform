@@ -180,14 +180,39 @@ def _index() -> Path:
     return STATIC / "index.html"
 
 
+# THE INDEX MUST NEVER BE CACHED, AND THE ASSETS BESIDE IT ALWAYS CAN BE.
+#
+# Vite content-hashes every bundle (assets/index-BEyN7S-T.js), so after a rebuild
+# the old filenames DO NOT EXIST any more. index.html is the only file that names
+# them, and it was served by a bare FileResponse -- no Cache-Control at all.
+#
+# With no Cache-Control but a Last-Modified, a browser is free to apply heuristic
+# caching: it reuses the file for a fraction of its age WITHOUT revalidating. So
+# after `sysiblectl update` the browser kept the OLD index.html, asked for the
+# bundle it named, got 404 from an image that no longer contains it, and rendered
+# an empty #root -- a blank page with only the themed background, which is
+# exactly what was reported, twice, and exactly why a hard refresh "fixed" it.
+#
+# no-store on the index, immutable on the hashed assets. That is the standard SPA
+# contract and it is what makes an update visible without a hard refresh.
+_NO_STORE = {"Cache-Control": "no-store, must-revalidate"}
+
+
+def _index_response() -> FileResponse:
+    return FileResponse(_index(), headers=_NO_STORE)
+
+
 @app.get("/")
 def index():
-    return FileResponse(_index())
+    return _index_response()
 
 
-# Serve built assets if present.
+# Serve built assets if present. They need no explicit policy: every bundle is
+# content-hashed, so a changed file is a different URL and whatever the browser
+# cached under the old name is simply never asked for again.
 if DIST.exists():
-    app.mount("/assets", StaticFiles(directory=str(DIST / "assets")), name="assets")
+    app.mount("/assets", StaticFiles(directory=str(DIST / "assets")),
+              name="assets")
 if STATIC.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
@@ -204,10 +229,15 @@ def spa(path: str):
     try:
         target = (base / path.lstrip("/")).resolve()
     except (OSError, ValueError):
-        return FileResponse(_index())
+        return _index_response()
     if (target == base or base in target.parents) and target.is_file():
+        # index.html can be reached by name as well as by fallback; it must carry
+        # the same no-store either way, or the one route that misses it is the one
+        # the browser used.
+        if target.name == "index.html":
+            return _index_response()
         return FileResponse(target)
-    return FileResponse(_index())
+    return _index_response()
 
 
 if __name__ == "__main__":

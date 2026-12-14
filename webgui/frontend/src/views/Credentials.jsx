@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
-import { Field, Modal, useErr } from '../ui.jsx'
+import { Field, Modal, useErr, SecretInput } from '../ui.jsx'
 
 export default function Credentials() {
   const [creds, setCreds] = useState([])
@@ -95,7 +95,7 @@ function SetSudo({ cred, onClose, onDone }) {
   return (
     <Modal title={`Sudo password — ${cred.name}`} onClose={onClose}>
       <div className="muted">Stored encrypted and used for <span className="mono">become</span> (sudo) during runs. Leave empty and save to clear it. Never shown again.</div>
-      <Field label="Sudo (become) password"><input type="password" value={pw} autoComplete="off" autoFocus onChange={(e) => setPw(e.target.value)} /></Field>
+      <Field label="Sudo (become) password"><SecretInput value={pw} autoFocus onChange={(e) => setPw(e.target.value)} placeholder="a password, or secrets.NAME" /></Field>
       {node}
       <button className="primary" onClick={() => wrap(async () => { await api('credentials/' + cred.id, { method: 'PATCH', json: { become_password: pw } }); onDone() })}>Save</button>
     </Modal>
@@ -129,8 +129,8 @@ function NewCred({ onClose, onDone }) {
       <div className="muted">{hint} Stored server-side and injected into runs — never shown again.</div>
       {kind === 'ssh' && (
         <Field label="Sudo (become) password — optional">
-          <input type="password" value={become} autoComplete="off" onChange={(e) => setBecome(e.target.value)}
-                 placeholder="only if become tasks need a sudo password" />
+          <SecretInput value={become} onChange={(e) => setBecome(e.target.value)}
+                       placeholder="a password, or secrets.NAME" />
         </Field>
       )}
       {node}

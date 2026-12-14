@@ -22,7 +22,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = (ROOT / "backend" / "app.py").read_text(encoding="utf-8")
-VIEW = (ROOT / "webgui" / "frontend" / "src" / "views" / "Vault.jsx").read_text(encoding="utf-8")
+VIEW = (ROOT / "webgui" / "frontend" / "src" / "views" / "Secrets.jsx").read_text(encoding="utf-8")
 
 SERVER_RE = r"^[A-Za-z_][A-Za-z0-9_]*$"
 

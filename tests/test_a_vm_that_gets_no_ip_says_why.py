@@ -47,6 +47,21 @@ case "$cmd" in
     echo '------------------------------------------------------------------------------------------------------'
     [ -n "$LEASED_MAC" ] && echo " 2026-11-27 21:30:00   $LEASED_MAC   ipv4       192.168.122.45/24     leaseholder   01:$LEASED_MAC"
     exit 0;;
+  net-dumpxml)
+    # WHAT KIND OF NETWORK THIS IS. The diagnostic reads it before deciding what
+    # an empty lease table means, so a stub that cannot answer leaves it unable
+    # to tell a broken VM from a bridged network -- which is the whole point.
+    # NET_FORWARD=bridge drops the <dhcp> block, as libvirt really does.
+    if [ "${NET_FORWARD:-nat}" = bridge ]; then
+      echo "<network><name>$1</name><forward mode='bridge'/><bridge name='br0'/></network>"
+    elif [ "${NET_NODHCP:-0}" = 1 ]; then
+      # Routed, but with no <dhcp> range -- a real and legal configuration whose
+      # symptom is identical to the bridged one and whose remedy is not.
+      echo "<network><name>$1</name><forward mode='${NET_FORWARD:-nat}'/><ip address='192.168.122.1'/></network>"
+    else
+      echo "<network><name>$1</name><forward mode='${NET_FORWARD:-nat}'/><ip address='192.168.122.1'><dhcp><range start='192.168.122.2' end='192.168.122.254'/></dhcp></ip></network>"
+    fi
+    exit 0;;
   domstate) eval "echo \${STATE_$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_'):-running}";;
   domiflist)
     echo ' Interface   Type      Source     Model    MAC'
@@ -74,9 +89,15 @@ def host(tmp_path):
     logs = tmp_path / "qemu"
     logs.mkdir()
 
-    def run(doms="", logfiles=None, dmesg=None, **env):
+    def run(doms="", logfiles=None, dmesg=None, journal=None, **env):
         for name, body in (logfiles or {}).items():
             (logs / (name + ".log")).write_text(body)
+        # THE HOST'S JOURNAL, stubbed. Without this the "did the guest ever ask
+        # for an address" check reads whatever journalctl this machine happens to
+        # have -- usually none in a container -- so "it never asked" would pass by
+        # accident of environment and "it did ask" could not be driven at all.
+        (bin_ / "journalctl").write_text("#!/bin/sh\ncat <<'E'\n" + (journal or "") + "\nE\n")
+        (bin_ / "journalctl").chmod(0o755)
         if dmesg is not None:
             (bin_ / "dmesg").write_text("#!/bin/sh\ncat <<'E'\n" + dmesg + "\nE\n")
             (bin_ / "dmesg").chmod(0o755)
@@ -196,13 +217,21 @@ def test_a_stopped_vm_is_not_crossed_twice_for_one_cause(host):
 
 @root_only
 def test_a_running_vm_with_no_lease_is_a_real_fault(host):
-    """The other half: if it IS up and has no address, that is the guest's doing
-    and must still be reported -- the fix above must not silence it."""
+    """The other half: if it IS up and has no address, that must still be
+    reported -- the stopped-VM fix must not silence it.
+
+    This used to also require the words "never asked for an address" here. That
+    was the line's own GUESS about which side of the wire the fault was on, made
+    with nothing to support it; the question is answered with evidence by the
+    "Did the VM even ask?" step now, so the lease line states the fact and stops
+    there. The fault is still reported, which is what this test is for."""
     steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="")
     assert _one(steps, "state")["status"] == "ok"
     lease = _one(steps, "lease")
     assert lease["status"] == "failed", lease
-    assert "never asked for an address" in lease["detail"]
+    assert "no lease" in lease["detail"] and "ubuntu-1" in lease["detail"]
+    assert _one(steps, "dhcpreq")["status"] == "failed", \
+        "the fault is reported but nothing says which side of the wire it is on"
 
 
 @root_only
@@ -278,3 +307,158 @@ def test_a_missing_virsh_is_said_not_crashed_through(host, tmp_path):
     steps = h.parse_steps(p.stdout, h.BOOT_STEP_LABELS)
     assert _one(steps, "domains")["status"] == "failed"
     assert "not installed" in _one(steps, "domains")["detail"]
+
+
+# --------------------------------------------- and the network it is reading
+
+@root_only
+def test_a_bridged_network_is_not_blamed_on_the_guest(host):
+    """REPORTED: an apply died on "couldn't retrieve IP address of domain", and
+    both this diagnostic and the run log read the empty lease table as a fault.
+
+    libvirt runs dnsmasq only for a network it ROUTES. For forward mode='bridge'
+    the VMs are on the host LAN, the LAN answers their DHCP, and this table is
+    empty forever -- for a healthy VM with a good address. Telling the operator
+    "it never asked for an address, look at the guest" sends them to search a
+    guest that is fine."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 NET_FORWARD="bridge")
+    mode = _one(steps, "netmode")
+    assert mode["status"] == "failed", mode
+    assert "qemu" in mode["detail"].lower() and "agent" in mode["detail"].lower(), \
+        f"it does not say where the address can actually be read: {mode['detail']}"
+    lease = _one(steps, "lease")
+    assert lease["status"] == "ok", \
+        f"an empty lease table on a bridged network is not a fault: {lease}"
+    assert "never asked for an address" not in lease["detail"], \
+        "the guest is still being blamed for a lease that was never going to exist"
+
+
+@root_only
+def test_a_routed_network_says_a_lease_was_expected(host):
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb",
+                 LEASED_MAC="52:54:00:bb:bb:bb")
+    mode = _one(steps, "netmode")
+    assert mode["status"] == "ok", mode
+    assert "dhcp" in mode["detail"].lower()
+
+
+@root_only
+def test_a_routed_network_with_no_dhcp_range_is_named_as_that(host):
+    """forward mode='nat' only says libvirt ROUTES it. The <dhcp><range> block is
+    what makes dnsmasq hand out addresses, and it is optional -- without it the
+    lease table is empty for a different reason, with a different remedy."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 NET_NODHCP="1")
+    mode = _one(steps, "netmode")
+    assert mode["status"] == "failed", mode
+    assert "dhcp" in mode["detail"].lower() and "range" in mode["detail"].lower(), \
+        f"it does not say what is actually missing: {mode['detail']}"
+    assert "bridge" not in mode["detail"].lower(), \
+        f"a routed network with no range is being called bridged: {mode['detail']}"
+    assert _one(steps, "lease")["status"] == "ok", \
+        "there is no lease table to be absent from; that is not the VM's fault"
+
+
+# ------------------------------------------ did the guest ever ask for one?
+
+@root_only
+def test_a_vm_that_never_asked_is_said_to_have_never_asked(host):
+    """REPORTED by elimination: one VM of several had no address, the network was
+    NAT with leases, qemu's log was clean, and the diagnosis said "Look at the
+    guest, not the hypervisor" -- with nothing to look at, because the generated
+    domain's console is a pty and is not retained.
+
+    libvirt's dnsmasq logs every DHCPDISCOVER it hears, by MAC, and nothing was
+    reading it. Silence there is the finding: the guest never spoke."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="")
+    req = _one(steps, "dhcpreq")
+    assert req["status"] == "failed", req
+    assert "never asked" in req["detail"], req["detail"]
+    assert "inside the VM" in req["detail"], \
+        "it does not say which side of the wire to look at"
+
+
+@root_only
+def test_a_vm_that_did_ask_is_not_blamed(host):
+    """The other half, and the reason the question is worth asking: a request
+    that was made and never answered is a fault on THIS side, and reads
+    identically in the lease table."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 journal="dnsmasq-dhcp[901]: DHCPDISCOVER(virbr1) 52:54:00:bb:bb:bb")
+    req = _one(steps, "dhcpreq")
+    assert req["status"] == "ok", req
+    assert "asked" in req["detail"].lower()
+
+
+@root_only
+def test_the_question_is_not_asked_where_it_has_no_meaning(host):
+    """A bridged network keeps no leases and libvirt hears no DHCP on it, so
+    silence proves nothing and must not be reported as the guest's fault."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="",
+                 NET_FORWARD="bridge")
+    assert not [x for x in steps if x["step"] == "dhcpreq"], \
+        "silence on a bridged network is being read as the guest never asking"
+
+
+# ------------------------------------- what the VMs that DO work already prove
+
+@root_only
+def test_a_working_sibling_is_used_to_rule_things_out(host):
+    """REPORTED by the operator pasting the lease table:
+
+        arch-lab-2    192.168.100.90
+        ubuntu-lab-1  192.168.100.141   ... and five more
+
+    while the apply had died on libvirt_domain.vm_arch_lab[0] -- arch-lab-1, the
+    only VM in the table without an address. Same image, same spec, same network,
+    same host as arch-lab-2, which was fine.
+
+    Everything shared is therefore innocent, and that is the most informative
+    fact on the screen. The diagnostic reported each VM on its own and left the
+    operator to notice it, after an evening spent on the network, the distro and
+    the CPU -- every one of which was ruled out by a VM sitting two rows away.
+    """
+    steps = host(doms="arch-lab-1 arch-lab-2",
+                 MAC_arch_lab_1="52:54:00:aa:aa:aa",
+                 MAC_arch_lab_2="52:54:00:d2:14:dc",
+                 LEASED_MAC="52:54:00:d2:14:dc")
+    sib = _one(steps, "siblings")
+    assert sib["status"] == "failed", sib
+    assert "arch-lab-1" in sib["detail"], \
+        f"the VM that failed is not named: {sib['detail']}"
+    assert "arch-lab-2" not in sib["detail"].split("(")[-1], \
+        "the working VM is listed among the failures"
+    assert "ruled out" in sib["detail"], \
+        f"it does not say what the working VMs exonerate: {sib['detail']}"
+
+
+@root_only
+def test_when_none_of_them_work_it_says_the_opposite(host):
+    """The other direction matters just as much: if nothing has an address, the
+    shared things are exactly where to look, not where to stop looking."""
+    steps = host(doms="arch-lab-1 arch-lab-2",
+                 MAC_arch_lab_1="52:54:00:aa:aa:aa",
+                 MAC_arch_lab_2="52:54:00:d2:14:dc", LEASED_MAC="")
+    sib = _one(steps, "siblings")
+    assert sib["status"] == "failed"
+    assert "not one guest" in sib["detail"], sib["detail"]
+    assert "what they share" in sib["detail"], sib["detail"]
+
+
+@root_only
+def test_nothing_is_compared_when_everything_works(host):
+    steps = host(doms="arch-lab-2", MAC_arch_lab_2="52:54:00:d2:14:dc",
+                 LEASED_MAC="52:54:00:d2:14:dc")
+    assert not [x for x in steps if x["step"] == "siblings"], \
+        "a healthy host is being given a comparison it does not need"
+
+
+@root_only
+def test_the_lease_line_no_longer_guesses_at_the_guest(host):
+    """It used to end "it booted and never asked for an address. Look at the
+    guest, not the hypervisor" -- which is now a separate check with evidence
+    behind it, so the lease line must stop asserting it."""
+    steps = host(doms="ubuntu-1", MAC_ubuntu_1="52:54:00:bb:bb:bb", LEASED_MAC="")
+    assert "never asked for an address" not in _one(steps, "lease")["detail"], \
+        "the lease line still guesses at the guest"

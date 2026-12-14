@@ -28,6 +28,16 @@ export function setRole(r) {
 export const canWrite = () => role === 'operator' || role === 'superuser'
 export const isSuperuser = () => role === 'superuser'
 
+// Who decides which organizations this user is in: 'slop' when the gateway
+// asserted them, 'local' when SLEP fell back to its own members and teams.
+// Not persisted -- it is a property of the request, and a stale value would
+// make the Organizations view describe the wrong authority after a sign-in
+// through the other front door. /me answers it on every page load.
+let tenancy = ''
+export const getTenancy = () => tenancy
+export function setTenancy(t) { tenancy = t || '' }
+export const slopDecidesOrgs = () => tenancy === 'slop'
+
 // Theme. The decision lives in ONE place — the pre-paint script in index.html,
 // which owns the "sysible-theme" key every Sysible console reads and the
 // migration off the old per-app keys. These are thin wrappers over it, NOT a

@@ -4,6 +4,8 @@
 **Author, orchestrate, and run your automation — Ansible and Terraform —
 from one self-hosted console, with a real in-browser IDE.**
 
+> **Something not working?** [Troubleshooting](docs/TROUBLESHOOTING.md).
+
 SLEP is to infrastructure *automation* what Sysible Controller is to fleet
 *administration*. Think **Ansible Automation Platform (AAP), but friendly** — the
 same core model (projects, inventories, credentials, job templates, runs) without

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
-import { api, setToken, setRole, isSuperuser, getTheme, applyTheme, apiUrl } from './api.js'
+import { ViewBoundary } from './ViewBoundary.jsx'
+import { api, setToken, setRole, isSuperuser, getTheme, applyTheme, apiUrl, setTenancy } from './api.js'
 import { Field, useErr } from './ui.jsx'
 import Logo from './Logo.jsx'
 import Organizations from './views/Organizations.jsx'
@@ -10,7 +11,7 @@ import Controllers from './views/Controllers.jsx'
 import Credentials from './views/Credentials.jsx'
 import JumpHosts from './views/JumpHosts.jsx'
 import Hypervisors from './views/Hypervisors.jsx'
-import Vault from './views/Vault.jsx'
+import Secrets from './views/Secrets.jsx'
 import Users from './views/Users.jsx'
 import Infrastructure from './views/Infrastructure.jsx'
 import { InfraActions } from './views/InfraActions.jsx'
@@ -36,7 +37,7 @@ const NAV = [
   { key: 'credentials', label: 'Credentials', icon: 'key' },
   { key: 'jumphosts', label: 'Jump Hosts', icon: 'jump' },
   { key: 'hypervisors', label: 'Hypervisors', icon: 'hypervisor' },
-  { key: 'vault', label: 'Variable Vault', icon: 'lock' },
+  { key: 'vault', label: 'Secrets', icon: 'lock' },
   { key: 'templates', label: 'Job Templates', icon: 'template', group: 'Run' },
   { key: 'runs', label: 'Runs', icon: 'play' },
   { key: 'pipelines', label: 'Pipelines', icon: 'pipeline' },
@@ -143,7 +144,8 @@ export default function App() {
       // api(). On success we're in; a 401 just falls through to setup/login.
       try {
         const me = await api('me')
-        setUsername(me.username); setRole(me.role); setRoleName(me.role); setAuthed(true); setReady(true); return
+        setUsername(me.username); setRole(me.role); setRoleName(me.role)
+        setTenancy(me.tenancy || ''); setAuthed(true); setReady(true); return
       } catch { /* not signed in yet — decide between first-run setup and login */ }
       try {
         const h = await fetch(apiUrl('/api/health')).then((r) => r.json())
@@ -232,6 +234,11 @@ export default function App() {
       </aside>
       <main className="view">
         {runId == null && !project && <HealthBanner />}
+        {/* Keyed so navigating away clears a crash: an error panel that outlived
+            the view it belonged to would read as the whole console being broken,
+            which is the thing this exists to stop. */}
+        <ViewBoundary key={runId != null ? `run:${runId}` : project ? `project:${project.id}` : `view:${view}`}
+                      label={runId != null ? `run #${runId}` : project ? `project ${project.name}` : view}>
         {runId != null ? <RunLog runId={runId} onBack={() => setRunId(null)} onOpenRun={setRunId}
           backLabel={project ? project.name : (NAV.find((n) => n.key === view)?.label || 'Runs')} />
           : project ? <><InfraActions project={project} refreshKey={infraBump} onOpenRun={setRunId} onOpenProject={setProject} /><Ide project={project} theme={theme} onBack={() => setProject(null)} onRun={(id) => setRunId(id)} onInfraChanged={() => setInfraBump((n) => n + 1)} /></>
@@ -246,11 +253,12 @@ export default function App() {
                 : view === 'controllers' ? <Controllers />
                   : view === 'credentials' ? <Credentials />
                     : view === 'jumphosts' ? <JumpHosts />
-                    : view === 'vault' ? <Vault />
+                    : view === 'vault' ? <Secrets />
                       : view === 'schedules' ? <Schedules />
                         : view === 'activity' ? <Activity />
                           : view === 'users' ? <Users />
                             : <Runs onOpen={setRunId} />}
+        </ViewBoundary>
       </main>
     </div>
   )

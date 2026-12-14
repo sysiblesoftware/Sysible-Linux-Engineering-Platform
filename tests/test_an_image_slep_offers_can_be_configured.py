@@ -73,14 +73,56 @@ def test_a_modern_python_is_installed_where_zypper_exists(script):
         "the SUSE python packages are attempted on non-SUSE images too: " + line[0][:200]
 
 
+# WHERE a python symlink may point, not whether one may exist.
+#
+# This used to fail on ANY line containing both "ln -sf" and "python", which
+# states the rule more broadly than the rule is. The danger it exists for is
+# precise: cloud-init is itself running on /usr/bin/python3 while this script
+# executes, and on Leap the system tooling -- zypper included -- expects 3.6
+# there, so swapping it mid-boot breaks the very script doing the swapping.
+#
+# Creating a NEW name in /usr/local/bin takes nothing away from anyone, and is
+# what lets one interpreter path be correct on every image SLEP builds. The
+# check now reads the link's DESTINATION, which is the thing that matters, and
+# is stricter about it than the substring ban was: anything outside
+# /usr/local/bin fails, including paths the old rule would have missed because
+# the word "python" happened not to appear on that line.
+_SYSTEM_DIRS = ("/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/lib/")
+
+
 def test_the_system_python3_is_never_repointed(script):
-    """cloud-init is itself executing on /usr/bin/python3 while this runs, and
-    Leap's own tooling expects 3.6 there. Swapping it mid-boot is a way to break
-    the very script doing the swapping."""
-    for bad in ("ln -sf", "update-alternatives", "alternatives --set"):
+    for bad in ("update-alternatives", "alternatives --set"):
         for line in script.split("\n"):
             if bad in line and "python" in line:
                 pytest.fail(f"the setup script repoints the system python: {line.strip()[:200]}")
+    for line in script.split("\n"):
+        if "ln -sf" not in line:
+            continue
+        for frag in line.split("ln -sf")[1:]:
+            dest = (frag.split("&&")[0].split(";")[0].split("||")[0]).split()
+            if len(dest) < 2:
+                continue
+            target = dest[1].strip('"\'')
+            if not target.startswith("/usr/local/bin/"):
+                pytest.fail("a symlink is created outside /usr/local/bin, which "
+                            f"may be replacing a system binary: {line.strip()[:200]}")
+
+
+def test_a_link_into_usr_local_bin_is_allowed(script):
+    """The other half of the rule above: the guard must not have been narrowed
+    into one that passes for everything. SLEP's whole answer to "install a
+    specific version of python on all VMs" is one stable name in /usr/local/bin,
+    so if this stops being present the guard is no longer protecting anything."""
+    assert "/usr/local/bin/python3-sysible" in script, \
+        "the stable interpreter path is gone from the first-boot script"
+
+
+def test_the_guard_would_still_catch_a_real_repoint():
+    """A guard nobody has watched fail is a guard nobody has tested."""
+    import pytest as _pytest
+    bad = 'ln -sf /usr/bin/python3.11 /usr/bin/python3'
+    with _pytest.raises(BaseException):
+        test_the_system_python3_is_never_repointed(bad)
 
 
 def test_arch_is_deliberately_not_given_pacman(script):

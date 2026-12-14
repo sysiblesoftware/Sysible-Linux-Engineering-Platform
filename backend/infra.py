@@ -12,6 +12,7 @@ the IDE and is easy to tweak by hand afterwards.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -21,9 +22,17 @@ import subprocess
 _COUNT = {"key": "count", "label": "How many VMs", "type": "number", "default": 1}
 _PREFIX = {"key": "name_prefix", "label": "Name prefix", "type": "text", "default": "app"}
 _HOSTNAME = {"key": "hostname", "label": "Hostname (base name set on the VMs)", "type": "text",
-             "default": "sysible",
-             "help": "The OS hostname the VMs boot with. A single VM gets exactly this; several get "
-                     "it suffixed (sysible-1, sysible-2, …). Set per-VM via the cloud-init meta-data."}
+             "default": "",
+             "help": "The OS hostname the VMs boot with, numbered per VM (web-1, web-2, …). "
+                     "Leave it empty to use the name prefix, so a machine answers to the same "
+                     "name the inventory and the Controller know it by. "
+                     "Set per-VM via the cloud-init meta-data."}
+# A SINGLE VM USED TO GET THE BARE NAME, unsuffixed ("sysible", not "sysible-1"),
+# while sysible_hosts called it "<name_prefix>-1". So at count=1 there was NO
+# value of this field that made the OS hostname match the name SLEP itself uses:
+# the machine enrolled under one name and sat in the inventory under another.
+# Numbering is now unconditional, which is what groups mode has always done --
+# there the group name IS the hostname, always suffixed.
 # libvirt only: how the provider learns each VM's IP after boot. On a libvirt-managed
 # NAT network the IP is read from libvirt's own DHCP lease (the reliable default). On a
 # network BRIDGED to the host LAN, the VMs get their IPs from the LAN's DHCP server,
@@ -38,13 +47,79 @@ _NET_MODE = {"key": "net_mode", "label": "How the VMs get their IP address", "ty
                      "DHCP, which libvirt can't read; the QEMU guest agent reports the IP instead. The VMs "
                      "install the agent on first boot, so a bridged first apply can take a couple minutes "
                      "longer while it comes up."}
+# HOW LONG TO WAIT FOR THE FIRST BOOT, and why this is a field at all.
+#
+# `wait_for_lease = true` blocks the create until the VM appears in libvirt's
+# DHCP lease table. The deadline for that is the resource's CREATE timeout, and
+# dmacvicar/libvirt declares it as five minutes
+# (libvirt/resource_libvirt_domain.go: Timeouts{Create: schema.DefaultTimeout(5 *
+# time.Minute)}), consumed by the lease wait at libvirt/domain.go:
+# Timeout: rd.Timeout(schema.TimeoutCreate). Five minutes is the whole budget for
+# define + start + boot + cloud-init + DHCP.
+#
+# Reported twice from one host: Arch VMs timing out at "Still creating...
+# [4m50s elapsed]" while ubuntu, suse and rocky succeeded. Both domains were
+# running, their qemu logs were clean, their disks and cloud-init ISOs were
+# attached, and -cpu host confirmed the CPU. Nothing had failed -- eight VMs with
+# one vCPU each, all booting at once, and the slowest image crossed five minutes.
+#
+# `timeouts { create = ... }` is the only lever on this line, and the provider
+# documents it nowhere: website/docs/r/domain.html.markdown describes
+# wait_for_lease without mentioning a duration at all. `create` is also the ONLY
+# key the resource accepts -- it declares no Update or Delete -- so `update` or
+# `delete` here would fail validation.
+#
+# Pinned to ~> 0.7.0, so this applies. The 0.9.x rewrite drops both
+# `wait_for_lease` and the timeouts block for a per-interface
+# `wait_for_ip { timeout = ... }`; moving there is a config rewrite, not a bump.
+_BOOT_WAIT = {"key": "boot_wait", "label": "Wait for first boot (minutes)",
+              "type": "select", "default": "15",
+              "choices": ["5", "10", "15", "30", "45"],
+              "help": "How long to wait for a new VM to come up and take a DHCP "
+                      "address before giving up. The provider's own default is 5, "
+                      "which several VMs booting at once on a small host can "
+                      "exceed -- the apply then fails on a VM that was only slow. "
+                      "Raising it also means a genuinely broken VM takes this long "
+                      "to report."}
+# WHICH PYTHON ANSIBLE SHOULD USE ON THESE VMs, chosen BEFORE the build.
+#
+# Reported as "I get this error all the time", on VMs this platform had just
+# created: every task on the openSUSE pair died with a SyntaxError on
+# `from __future__ import annotations` in AnsiballZ_setup.py, while the Rocky
+# box was fine. That import needs Python 3.7+, every module Ansible ships starts
+# with it, and Leap's /usr/bin/python3 is 3.6 -- so on those images EVERY task
+# fails identically, before the playbook does anything.
+#
+# The remedy is one Ansible host variable, and SLEP already writes host
+# variables into the inventory. But the answer to "just set it on the host" was
+# "I wouldn't be able to do that during the build", which is exactly right: the
+# VMs do not exist until the apply runs, and the inventory is generated from its
+# output. There is no host to set anything on until it is too late.
+#
+# So it is set on the GROUP, before the build, and every VM that group creates
+# carries it. Empty keeps Ansible's own discovery, which is right for images
+# whose default python is new enough.
+_PY_INTERPRETER = {
+    "key": "python_interpreter",
+    "label": "Ansible Python interpreter (optional)",
+    "type": "text", "default": "",
+    "help": "Leave empty and these VMs get /usr/local/bin/python3-sysible, "
+            "which SLEP links at first boot to whichever Python >= 3.9 the "
+            "image turned out to have -- correct on every image without naming "
+            "a version, and the reason openSUSE Leap (whose /usr/bin/python3 is "
+            "3.6) no longer needs anything typed here. Give a path to override "
+            "it, or the word 'discover' to use Ansible's own interpreter "
+            "discovery instead. Written as ansible_python_interpreter on every "
+            "VM this group makes.",
+}
 _SSH_USER = {"key": "ssh_user", "label": "Login user", "type": "text", "default": "ubuntu"}
 _SSH_KEY = {"key": "ssh_public_key", "label": "Deploy SSH public key (for SLEP access)",
             "type": "textarea", "default": "", "help": "Paste an ssh-ed25519/ssh-rsa public key. Optional."}
 _SSH_PASSWORD = {"key": "ssh_password", "label": "Login password (optional — enables password SSH)",
                  "type": "password", "default": "",
                  "help": "Set a password for the login user and turn ON password SSH. Leave blank for "
-                         "key-only. Stored hashed (SHA-512) in the VM's cloud-init, not in plaintext."}
+                         "key-only. A password, or secrets.NAME to take one from Secrets. Stored "
+                         "hashed (SHA-512) in the VM's cloud-init, not in plaintext."}
 # The CLOUD RESOURCE TAG, and nothing else. Terraform puts it in
 # `tags = [var.environment, "slep"]` and `Environment = var.environment` across
 # every renderer below — it names the resources in the cloud console, and has
@@ -56,7 +131,10 @@ _SSH_PASSWORD = {"key": "ssh_password", "label": "Login password (optional — e
 # environment picker's value, or with "" when enrolment was off. Two different
 # things were sharing one key and the label pointed at the wrong one. The group
 # to enroll into is `controller_environment` now.
-_ENV = {"key": "environment", "label": "Environment tag (names the resources in your cloud)",
+# "in your cloud" was wrong for half the providers it is shown to: libvirt is a
+# hypervisor on your own network and Proxmox is a box in the rack. One option,
+# six providers, so the wording has to hold for all of them.
+_ENV = {"key": "environment", "label": "Environment tag (names the resources this run creates)",
         "type": "text", "default": "production",
         "help": "Tags the created resources, e.g. dev / staging / production. "
                 "Not the Controller environment — that is chosen further down."}
@@ -118,6 +196,62 @@ def normalize_arch(name: str) -> str:
 # Rather than add eight more by pattern-matching the x86_64 paths and calling them
 # checked, they are left out: an operator on aarch64 pastes a URL, and
 # image_arch() + the hypervisor check still protect them if it is the wrong one.
+# ------------------------------------------------------------- artifact cache
+# Base images are big and get fetched again on every fresh apply. artifacts/ in
+# this repo runs a caching mirror; when it is configured, a known upstream URL is
+# rewritten to it here.
+#
+# THE HYPERVISOR FETCHES THE IMAGE, NOT SLEP. `source` on a libvirt_volume is a
+# URL libvirtd opens itself, on the hypervisor host. So the cache has to be
+# reachable FROM THERE, and SLEP being able to reach it proves nothing -- which is
+# why this is a full base URL the operator sets, not a flag that turns on a guess.
+#
+# OFF unless SYSIBLE_ARTIFACTS_URL is set, so every project that exists today
+# generates byte-identical Terraform until somebody opts in.
+#
+# One entry per host in CLOUD_IMAGES below, plus HashiCorp's releases. A host
+# that is offered in the picker but missing here would quietly keep downloading
+# from upstream while appearing to be covered, so a test checks the two lists
+# against each other -- and against the locations the cache actually serves,
+# because a path with no nginx location behind it is a 404 at apply time.
+_ARTIFACT_PREFIXES = (
+    ("https://cloud-images.ubuntu.com/", "/ubuntu/"),
+    ("https://cloud.debian.org/", "/debian/"),
+    ("https://geo.mirror.pkgbuild.com/images/", "/arch/"),
+    ("https://download.rockylinux.org/pub/rocky/", "/rocky/"),
+    ("https://repo.almalinux.org/", "/alma/"),
+    ("https://cloud.centos.org/", "/centos/"),
+    ("https://download.fedoraproject.org/pub/fedora/linux/", "/fedora/"),
+    ("https://download.opensuse.org/", "/opensuse/"),
+    ("https://releases.hashicorp.com/", "/hashicorp/"),
+)
+
+
+def artifact_cache_url(url: str, base: str = None) -> str:
+    """Rewrite a known upstream image URL to the local artifact cache.
+
+    Returns the URL UNCHANGED when no cache is configured, when it is not one the
+    cache fronts, or when it already points at the cache. Safe to apply to
+    anything, including a URL an operator typed by hand -- which matters, because
+    this runs over whatever is in the spec, not over a vetted list.
+
+    Idempotent on purpose: a spec saved after one rewrite comes back through here
+    on the next generate, and a second pass must not nest the path inside itself.
+    """
+    if base is None:
+        base = os.getenv("SYSIBLE_ARTIFACTS_URL", "")
+    base = (base or "").strip().rstrip("/")
+    url = (url or "").strip()
+    if not base or not url:
+        return url
+    if url.startswith(base + "/"):
+        return url
+    for upstream, path in _ARTIFACT_PREFIXES:
+        if url.startswith(upstream):
+            return base + path + url[len(upstream):]
+    return url
+
+
 CLOUD_IMAGES = [
     {"label": "Ubuntu 24.04 LTS (Noble)", "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img", "arch": "x86_64"},
     {"label": "Ubuntu 22.04 LTS (Jammy)", "url": "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img", "arch": "x86_64"},
@@ -204,7 +338,8 @@ PROVIDERS = {
                      "hypervisor — to use an image on the hypervisor, name it under “Existing pool volume”."},
             {"key": "network", "label": "Network name", "type": "text", "default": "default"},
             _NET_MODE,
-            _HOSTNAME, _SSH_USER, _SSH_KEY, _SSH_PASSWORD, _ENV,
+            _HOSTNAME, _BOOT_WAIT, _SSH_USER, _PY_INTERPRETER, _SSH_KEY,
+            _SSH_PASSWORD, _ENV,
         ],
     },
     "proxmox": {
@@ -417,6 +552,8 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         f"chmod 700 /home/{ssh_user}/.ssh; chmod 600 /home/{ssh_user}/.ssh/authorized_keys",
         f"printf '%s\\n' '{ssh_user} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/90-slep-{ssh_user}",
         f"chmod 440 /etc/sudoers.d/90-slep-{ssh_user}",
+        # BEFORE the package installs below: see _PY_LINK.
+        _PY_LINK,
         # install + start an SSH server (apt → dnf → zypper → yum), cross-distro,
         # best-effort. zypper was missing, so on an openSUSE image every install
         # below silently did nothing -- and openSUSE Leap is in SLEP's own catalog.
@@ -451,7 +588,66 @@ def _cloudinit(ssh_user: str, keys: list[str], password: str = "", hashed_passwo
         # working across Leap releases as the package name moves on. zypper-only:
         # these names do not exist elsewhere, and the other images already ship a
         # modern interpreter.
-        "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then for _p in python313 python312 python311; do zypper --non-interactive install -y \"$_p\" >/dev/null 2>&1 && break; done; fi || true",
+        # `>/dev/null 2>&1` USED TO HIDE THIS ENTIRELY, and this is the one step
+        # whose failure breaks every later Ansible run on the VM. It did fail in
+        # the field -- two Leap VMs came up with python3-sysible pointing at 3.6
+        # -- and nothing anywhere recorded why. The output now goes to the
+        # cloud-init log and to a file the readiness check can read.
+        #
+        # `-y` is gone: --non-interactive already answers every prompt, so -y
+        # added nothing and a zypper that rejects it fails the whole install.
+        "if command -v zypper >/dev/null 2>&1 && ! command -v python3.11 >/dev/null 2>&1 && ! command -v python3.12 >/dev/null 2>&1 && ! command -v python3.13 >/dev/null 2>&1; then _l=/var/log/sysible-python.log; zypper --non-interactive --gpg-auto-import-keys refresh >>$_l 2>&1 || echo \"sysible: refresh failed\" >>$_l; for _try in 1 2 3; do for _p in python313 python312 python311; do echo \"sysible: attempt $_try: zypper install $_p\" >>$_l; if zypper --non-interactive install \"$_p\" >>$_l 2>&1; then echo \"sysible: installed $_p\" >>$_l; break 2; fi; done; echo \"sysible: attempt $_try installed nothing; waiting for network/repos\" >>$_l; zypper lr -u >>$_l 2>&1 || echo \"sysible: no repositories configured\" >>$_l; sleep 10; zypper --non-interactive --gpg-auto-import-keys refresh >>$_l 2>&1 || true; done; fi || true",
+        # ONE PREDICTABLE PATH ON EVERY VM, whatever it turned out to have.
+        #
+        # Asked as "what about installing a specific version of python on all
+        # VMs". A specific VERSION cannot be installed uniformly: Arch has no
+        # python3.11 package (it ships 3.14), Ubuntu noble needs a PPA for
+        # anything but 3.12, Rocky 9 has it in AppStream, Leap calls it
+        # python311. Four images, four answers, and a field that has to be
+        # filled in differently for each.
+        #
+        # A specific PATH can. Newest first, down to plain python3 so the link
+        # always exists -- on Arch it lands on 3.14, Ubuntu 3.12, Rocky 3.9, and
+        # on Leap whichever the loop above installed. Set the group's "Python for
+        # Ansible" to /usr/local/bin/python3-sysible and it is correct on all of
+        # them, which is what asking for one version was really after.
+        #
+        # The loop stops at the first package that installs, so what it leaves
+        # behind is whatever that Leap release happened to carry -- 3.13 on one
+        # image, 3.11 on another. An operator filling in the group's "Python for
+        # Ansible" field then has to GUESS which, and guessing wrong fails
+        # identically to having no modern python at all:
+        #
+        #     The module interpreter '/usr/bin/python3.11' was not found
+        #
+        # on a VM that had 3.13 all along. That was reported, after the first
+        # report had already been chased to the end. A stable name removes the
+        # guess: point the field at /usr/local/bin/python3-sysible and it is
+        # right on every Leap image, now and later.
+        #
+        # /usr/local/bin, never /usr/bin/python3: the system python on SUSE is
+        # 3.6 and zypper runs on it, so repointing it would break the package
+        # manager of every VM this platform builds.
+        # THE LINK IS ONLY MADE IF THE INTERPRETER CAN ACTUALLY RUN A MODULE.
+        #
+        # It used to fall through to plain /usr/bin/python3 and link whatever was
+        # there. On Leap that is 3.6, so when the install above failed the link
+        # was created pointing at the exact interpreter it exists to avoid --
+        # a name that looks right, resolving to one that cannot parse a module.
+        # Reported from the field: suse-lab-1 and -2 failed on
+        # "SyntaxError: future feature annotations is not defined" WITH the
+        # variable correctly set to this path.
+        #
+        # So ask the interpreter its own version instead of trusting the
+        # filename, and make no link at all when none qualifies. A missing link
+        # fails as "The module interpreter ... was not found", which is true,
+        # names the file, and already has its own help text in the run log --
+        # instead of a SyntaxError that reads like the playbook's fault.
+        #
+        # 3.9 is ansible-core 2.21's floor (keydist.interpreter_floor reads the
+        # same number off the installed ansible). 3.7 would merely parse.
+        _PY_LINK,
+        _PY_LINK_CHECK,
         # Map 127.0.1.1 to whatever hostname the VM actually booted with (set per-VM
         # via the cloud-init meta-data local-hostname, e.g. 'sysible') so sudo and
         # name resolution don't warn about an unresolvable host. Uses the runtime
@@ -682,6 +878,20 @@ def _libvirt_agent_block(spec) -> str:
     return ""
 
 
+def _boot_wait_minutes(spec) -> int:
+    """Minutes to allow for a new VM's first boot, clamped to something sane.
+
+    One number read in one place, because the two renderers must not drift: a
+    project whose groups wait fifteen minutes while its single VM waits five
+    would fail in exactly the confusing half-way manner this exists to stop.
+    """
+    try:
+        n = int(str(_opt(spec, "boot_wait", 15)).strip() or 15)
+    except (TypeError, ValueError):
+        n = 15
+    return max(5, min(n, 120))
+
+
 def _render_libvirt(spec, keys):
     # Heterogeneous VM groups (e.g. Ubuntu + Arch in one apply): when `groups` is given,
     # generate a resource set per group. Opt-in — the single-image path below is untouched.
@@ -690,6 +900,7 @@ def _render_libvirt(spec, keys):
         return _render_libvirt_groups(spec, keys, groups)
     ssh_user = _opt(spec, "ssh_user", "ubuntu")
     agent_block = _libvirt_agent_block(spec)
+    boot_wait = _boot_wait_minutes(spec)
     base_volume = _one_line(_opt(spec, "base_volume", "")).strip()
     # Storage: either clone each VM disk from an image ALREADY in the pool (no
     # download/upload — the fast path when the image is on the hypervisor), or pull
@@ -760,7 +971,7 @@ resource "libvirt_cloudinit_disk" "ci" {{
   # tying it to filemd5(cloudinit.cfg) means editing the account (e.g. a new password)
   # and re-applying forces cloud-init to apply it — a fixed instance-id would make
   # cloud-init treat the machine as "already configured" and silently skip the change.
-  meta_data = "instance-id: ${{var.name_prefix}}-${{count.index + 1}}-${{substr(filemd5("${{path.module}}/cloudinit.cfg"), 0, 10)}}\\nlocal-hostname: ${{var.vm_count > 1 ? "${{var.hostname}}-${{count.index + 1}}" : var.hostname}}\\n"
+  meta_data = "instance-id: ${{var.name_prefix}}-${{count.index + 1}}-${{substr(filemd5("${{path.module}}/cloudinit.cfg"), 0, 10)}}\\nlocal-hostname: ${{var.hostname}}-${{count.index + 1}}\\n"
 }}
 
 {storage}
@@ -800,6 +1011,11 @@ resource "libvirt_domain" "vm" {{
   lifecycle {{
     replace_triggered_by = [libvirt_cloudinit_disk.ci[count.index].id]
   }}
+  # The lease wait's deadline. See _BOOT_WAIT above: the provider's own default
+  # is five minutes for define + start + boot + cloud-init + DHCP combined.
+  timeouts {{
+    create = "{boot_wait}m"
+  }}
 }}
 '''
     variables = _vars({
@@ -807,11 +1023,20 @@ resource "libvirt_domain" "vm" {{
         "memory": ("number", int(spec.get("memory", 2048))),
         "vcpu": ("number", int(spec.get("vcpu", 2))),
         "pool": ("string", spec.get("pool", "default")),
-        "base_image": ("string", spec.get("base_image", "")),
+        "base_image": ("string", artifact_cache_url(spec.get("base_image", ""))),
         "base_volume": ("string", base_volume),
         "disk_size": ("number", int(spec.get("disk_size", 20))),   # GB; grows the CoW clone
         "network": ("string", spec.get("network", "default")),
-        "hostname": ("string", spec.get("hostname", "sysible")),
+        # THE MACHINE'S ONE NAME. Defaults to the name prefix, because that is
+        # what everything else calls it: the libvirt domain, the disk, the ISO,
+        # the sysible_hosts output and therefore the inventory and the
+        # Controller are all "<name_prefix>-<n>". A separate constant default
+        # ("sysible") meant every VM of every project booted answering to the
+        # same name, enrolled under it, and collided in the Controller's host
+        # list -- reported as two hosts called "sysible" where one "app-1" was
+        # expected.
+        "hostname": ("string", _one_line(str(spec.get("hostname") or "")).strip()
+                     or spec.get("name_prefix", "app")),
         "vm_count": ("number", spec.get("count", 1)),
         "name_prefix": ("string", spec.get("name_prefix", "app")),
         "environment": ("string", spec.get("environment", "production")),
@@ -840,6 +1065,7 @@ def _render_libvirt_groups(spec, keys, groups):
     every group so enrollment/inventory see all VMs. Resource names are suffixed by a
     slug of the group name so they never collide."""
     ssh_user = _opt(spec, "ssh_user", "ubuntu")
+    boot_wait = _boot_wait_minutes(spec)
     agent_block = _libvirt_agent_block(spec)
     blocks, host_lists, seen = [], [], set()
     for i, g in enumerate(groups):
@@ -851,12 +1077,27 @@ def _render_libvirt_groups(spec, keys, groups):
         # (hostname-safe slug), so the group name IS the hostname — there is no separate
         # global "name prefix" / "hostname" in groups mode.
         hostslug = _hostslug(g.get("name"), f"vm{i + 1}")
-        n = max(1, int(g.get("count", 1) or 1))
+        # A count of 0 means BUILD NONE OF THIS GROUP, and the group keeps its
+        # image, memory and disk settings for when it is turned back on. This
+        # used to be max(1, ...): the form took the 0, the generator silently
+        # built one anyway, and the only way to leave a distro out was to delete
+        # the group and retype it later.
+        #
+        # Blank or missing still means 1 -- that is "not set", not "none".
+        raw = g.get("count", 1)
+        n = 1 if raw is None or str(raw).strip() == "" else max(0, int(raw))
+        # Skipped AFTER the slug bookkeeping above, deliberately: slugs must not
+        # shift when a group is zeroed, or the groups either side of it get
+        # renamed and terraform destroys and rebuilds machines that did not
+        # change.
+        if n == 0:
+            continue
         mem = int(g.get("memory", 2048) or 2048)
         vcpu = int(g.get("vcpu", 2) or 2)
         disk_gb = int(g.get("disk_size", 20) or 20)
         base_volume = _one_line(g.get("base_volume", "")).strip()
-        base_image = _one_line(g.get("base_image", "")).strip()
+        base_image = artifact_cache_url(
+            _one_line(g.get("base_image", "")).strip())
         # Per-VM disk: clone an existing pool volume, or a base volume pulled from a URL.
         if base_volume:
             disk_res = (f'resource "libvirt_volume" "disk_{slug}" {{\n'
@@ -903,13 +1144,21 @@ def _render_libvirt_groups(spec, keys, groups):
             f'  disk {{ volume_id = libvirt_volume.disk_{slug}[count.index].id }}\n'
             f'  network_interface {{\n    network_name   = var.network\n    wait_for_lease = true\n  }}\n'
             f'  console {{\n    type        = "pty"\n    target_type = "serial"\n    target_port = "0"\n  }}\n'
-            f'  lifecycle {{\n    replace_triggered_by = [libvirt_cloudinit_disk.ci_{slug}[count.index].id]\n  }}\n}}')
+            f'  lifecycle {{\n    replace_triggered_by = [libvirt_cloudinit_disk.ci_{slug}[count.index].id]\n  }}\n'
+            f'  timeouts {{\n    create = "{boot_wait}m"  # the lease wait deadline; the provider default is 5m\n  }}\n}}')
         host_lists.append(
             f'[ for i, d in libvirt_domain.vm_{slug} : {{\n'
             f'    name = "{hostslug}-${{i + 1}}"\n'
             f'    ip   = try(d.network_interface[0].addresses[0], "")\n'
             f'    user = {_hcl(ssh_user)}\n  }} ]')
 
+    # Nothing to build. Generating it anyway yields a config with no resources
+    # and `concat()` with no arguments, which is not valid HCL -- terraform would
+    # fail at init with a parse error instead of saying what the operator did.
+    if not blocks:
+        raise ValueError(
+            "every group is set to build 0 VMs, so there is nothing to create — "
+            "set at least one group's count to 1 or more")
     main = ('terraform {\n  required_providers {\n'
             '    libvirt = { source = "dmacvicar/libvirt", version = "~> 0.7.0" }\n  }\n}\n\n'
             'provider "libvirt" {\n  uri = var.uri\n}\n\n'
@@ -1111,6 +1360,47 @@ def migrate_libvirt_main_tf(text: str, variables_text: str = "") -> tuple[str, l
             notes.append('set the VM CPU to host-passthrough so RHEL-family guests '
                          '(Rocky/Alma 9+) get the x86-64-v2 CPU they require and stop '
                          'panicking at boot')
+
+    # 4b) GIVE THE FIRST BOOT LONGER THAN FIVE MINUTES.
+    #
+    #     `wait_for_lease = true` blocks the create until the VM takes a DHCP
+    #     address, and the deadline for that is the resource's CREATE timeout,
+    #     which dmacvicar/libvirt declares as five minutes. Five minutes covers
+    #     define, start, boot, cloud-init AND DHCP between them.
+    #
+    #     Reported twice from one host: Arch VMs failing at "Still creating...
+    #     [4m50s elapsed]" while ubuntu, suse and rocky succeeded, with both
+    #     domains running, clean qemu logs, their cloud-init ISOs attached and
+    #     -cpu host in the command line. Nothing had failed; eight VMs with one
+    #     vCPU each were booting at once and the slowest image crossed five
+    #     minutes. An existing project cannot pick up the new default by being
+    #     re-rendered -- it is already written -- so it is migrated here.
+    #
+    #     PER DOMAIN, anchored on the same cloudinit line as the CPU above, for
+    #     the same reason: in groups mode one resource per group means a
+    #     whole-file guard patches the first and abandons the rest.
+    if 'cloudinit = libvirt_cloudinit_disk.' in text:
+        blocks = re.split(r'(?=resource "libvirt_domain")', text)
+        changed = False
+        for i, blk in enumerate(blocks):
+            if not blk.startswith('resource "libvirt_domain"'):
+                continue
+            if re.search(r'^\s*timeouts\s*\{', blk, re.M):
+                continue            # this domain already has one; leave it alone
+            patched_blk = re.sub(
+                r'(cloudinit = libvirt_cloudinit_disk\.\w+\[count\.index\]\.id)',
+                r'\1\n  timeouts { create = "15m" }  '
+                r'# the DHCP-lease wait; the provider default is 5m',
+                blk, count=1)
+            if patched_blk != blk:
+                blocks[i] = patched_blk
+                changed = True
+        if changed:
+            text = "".join(blocks)
+            notes.append('gave each VM 15 minutes to boot and take an address '
+                         'instead of the provider default of 5 -- several VMs '
+                         'starting at once on a small host can exceed it, and the '
+                         'apply then fails on a VM that was only slow')
     return text, notes
 
 
@@ -1415,6 +1705,11 @@ TF_GENERATOR_CHANGES = {
         "Ubuntu are unaffected, which is why only some VMs fail."),
 }
 
+# `$`, not `\Z`, and deliberately: re.M makes this a LINE scanner over a
+# whole Terraform file, so the anchor has to be end-of-LINE. (A blanket
+# sweep of `$` -> `\Z` across the platform's input validators caught this
+# one by mistake and the suite said so immediately: with `\Z` the stamp is
+# only ever found when it is the last thing in the file, which it never is.)
 _TF_STAMP_RE = re.compile(r"^#\s*sysible:tf-generator=(\d+)\s*$", re.M)
 
 
@@ -1459,6 +1754,9 @@ def generate(provider: str, spec: dict, controller_key: str = "", deploy_key: st
     # would otherwise ship unstamped and read as "generated before the stamp".
     if files.get("main.tf"):
         files["main.tf"] = _tf_header() + files["main.tf"]
+    # Shipped with every project so the pipeline's first step can make the
+    # hosts able to run modules at all. See _BOOTSTRAP_YML.
+    files["bootstrap-python.yml"] = _BOOTSTRAP_YML
     return files
 
 
@@ -1468,8 +1766,30 @@ def generate(provider: str, spec: dict, controller_key: str = "", deploy_key: st
 # now). These write a sensible starter file into the same project
 # so the operator can go straight from built VMs to configuring and maintaining
 # them, without hand-typing the scaffolding.
+# Everything a scaffolded playbook needs before its own first play: the
+# bootstrap, so the playbook works on an image whose /usr/bin/python3 is too old
+# for Ansible's modules -- openSUSE Leap's is 3.6 -- without the operator having
+# to know that, find a second file, and add it as a pipeline step.
+#
+# Two plays in one file, because gather_facts is per-play: play 1 prepares the
+# interpreter with gathering OFF (gathering is the thing that fails), play 2
+# configures the host with it on.
+_CONFIGURE_HEAD = """---
+# Make every host able to run Ansible's own modules, BEFORE the play below.
+#
+# bootstrap-python.yml ships with this project. It is a play of its own with
+# gather_facts off, because on an image whose /usr/bin/python3 is too old for
+# Ansible's modules -- openSUSE Leap's is 3.6 -- the implicit fact gathering is
+# itself what fails, before any task could fix it. gather_facts is per-play, so
+# this has to be a separate play, which is why it is imported rather than being
+# a task below.
+#
+# Delete this line if every image you target already ships Python >= 3.9.
+- ansible.builtin.import_playbook: bootstrap-python.yml
+
+"""
+
 _CONFIGURE_YML = """\
----
 # Configure — Ansible. Runs after the VMs exist (Create step). Target the hosts
 # you enrolled (pick the inventory built from your Controller environment), and
 # install / set up software here. Run it from the IDE: press Run -> Ansible.
@@ -1501,11 +1821,197 @@ _CONFIGURE_YML = """\
 """
 
 _SCAFFOLDS = {
-    "configure": ("configure.yml", lambda name: _CONFIGURE_YML.format(name=name or "hosts")),
+    # IMPORTED, not copied in. import_playbook pulls in the file that already
+    # ships with every infrastructure project, so there is ONE copy of the
+    # bootstrap on disk: fixing it fixes every playbook that imports it, and an
+    # operator reading the playbook can see what runs before their own work.
+    # Only the configure half is run through .format() -- the imported file
+    # contains Jinja, and str.format would eat its braces.
+    "configure": ("configure.yml",
+                  lambda name: (_CONFIGURE_HEAD
+                                + _CONFIGURE_YML.format(name=name or "hosts"))),
     # "maintain" was a Salt .sls scaffold. Keeping hosts in a declared state
     # over time is Sysible Baseline's job now; SLEP scaffolds the things that
     # BUILD a host, not the states that hold it there.
 }
+
+
+# A playbook that makes a host able to run Ansible's own modules, shipped with
+# every infrastructure project so it can be the pipeline's first step.
+#
+# WHY THIS EXISTS AS A PLAYBOOK AND NOT A BUILDING BLOCK. Ansible ships Python
+# modules to the target and ansible-core 2.21 needs Python >= 3.9 there.
+# openSUSE Leap ships /usr/bin/python3 = 3.6, so the IMPLICIT FACT GATHERING
+# fails before the first task of the operator's playbook runs. A task snippet
+# can never fix that -- by the time a task could run, gathering has already
+# failed. It has to be its own play, with gather_facts off.
+#
+# `raw` runs a shell command over SSH and ships no module at all (its action
+# plugin calls _low_level_execute_command), so it works on a host where nothing
+# else does.
+#
+# AND IT MAKES THE FAILURE VISIBLE. The same work is attempted at first boot by
+# cloud-init, where a failure is silent, lands on no screen, and is discovered
+# one playbook run later. Here it is a pipeline step: the package manager's own
+# error goes into the run log, the step goes red, and the run stops.
+#
+# It sets no fact: facts do not survive into the NEXT pipeline step, which is a
+# separate ansible-playbook invocation. It makes the PATH exist instead, which
+# is what each VM's inventory row already points at.
+# The bootstrap PLAY. Kept apart from the file around it so the same play can
+# be the first play of a scaffolded playbook, which is the better shape:
+# gather_facts is per-PLAY, so play 1 can prepare the interpreter with
+# gather_facts off and play 2 configure the host with it on -- one file, one
+# step, nothing for an operator to remember to wire up.
+_BOOTSTRAP_PLAY = """- name: Give every host a Python that Ansible can use
+  hosts: all
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Find a usable Python, installing one if this image has none
+      # raw ships no module, so it runs where nothing else can.
+      ansible.builtin.raw: |
+        # WAIT FOR CLOUD-INIT, AND WAIT PROPERLY. On SUSE it is installing the
+        # very interpreter this task is looking for, and it HOLDS THE PACKAGE
+        # MANAGER LOCK the whole time it does. Five minutes was a number with
+        # nothing behind it: cloud-init was still going, this gave up, said
+        # "carrying on", and walked straight into
+        #   System management is locked by the application with pid 1465 (zypper).
+        # Giving up early does not get the work done sooner, it guarantees a
+        # collision with the process doing the work.
+        if command -v cloud-init >/dev/null 2>&1; then
+          i=0
+          while [ $i -lt 240 ]; do
+            cloud-init status 2>/dev/null | grep -qE 'status: (done|error|disabled)' && break
+            [ $i -eq 0 ] && echo "waiting for cloud-init to finish first boot"
+            [ $i -gt 0 ] && [ $((i % 60)) -eq 0 ] \
+              && echo "still waiting for cloud-init ($((i / 12)) minutes)"
+            sleep 5
+            i=$((i + 1))
+          done
+          [ $i -ge 240 ] && echo "cloud-init still running after 20 minutes; continuing anyway"
+        fi
+        pick() {
+          for p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 \\
+                   /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 \\
+                   /usr/bin/python3; do
+            [ -x "$p" ] || continue
+            "$p" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' \\
+              >/dev/null 2>&1 || continue
+            echo "$p"; return 0
+          done
+          return 1
+        }
+        p="$(pick)" || p=""
+        if [ -z "$p" ]; then
+          echo "no usable python on this host; installing one"
+          # Output is kept: the package manager error is the thing that
+          # was missing every time this failed at first boot.
+          install_python() {
+            if command -v zypper >/dev/null 2>&1; then
+              zypper --non-interactive --gpg-auto-import-keys refresh 2>&1 || true
+              for n in python313 python312 python311; do
+                zypper --non-interactive install "$n" 2>&1 \
+                  && { echo "INSTALLED $n"; return 0; }
+              done
+              return 1
+            elif command -v apt-get >/dev/null 2>&1; then
+              apt-get update 2>&1 || true
+              apt-get install -y python3 2>&1 && { echo "INSTALLED python3"; return 0; }
+              return 1
+            elif command -v dnf >/dev/null 2>&1; then
+              dnf install -y python3 2>&1 && { echo "INSTALLED python3"; return 0; }
+              return 1
+            elif command -v yum >/dev/null 2>&1; then
+              yum install -y python3 2>&1 && { echo "INSTALLED python3"; return 0; }
+              return 1
+            fi
+            echo "no supported package manager on this host"
+            return 1
+          }
+          # A HELD LOCK IS NOT A MISSING PACKAGE. Every package manager refuses
+          # while another holds it, and the right answer is to wait, not to
+          # report the package unavailable. Three installs fired back to back
+          # produced four lock messages and a verdict of "no Python is
+          # available" on a host where Python was being installed at that
+          # moment. Up to ten minutes, which is a wait, not a hang.
+          busy=0
+          t=0
+          # Overridable so a test can exercise the retry in a second rather than
+          # in ten minutes. Same reason sysiblectl takes SYSIBLE_CERT_VERIFY_TRIES:
+          # the right wait for an operator is the wrong one for a test suite, and
+          # a retry nothing ever runs is a retry nobody has checked.
+          _pmsleep="${SLEP_PM_RETRY_SLEEP:-20}"
+          while [ $t -lt 30 ]; do
+            out="$(install_python 2>&1)"
+            rc=$?
+            printf '%s\\n' "$out"
+            [ $rc -eq 0 ] && break
+            case "$out" in
+              *"is locked"*|*"Could not get lock"*|*"currently holding"*|*"Unable to acquire"*)
+                busy=1
+                [ $t -eq 0 ] && echo "the package manager is busy; waiting for it to finish"
+                sleep "$_pmsleep"
+                t=$((t + 1))
+                continue ;;
+            esac
+            break
+          done
+          p="$(pick)" || p=""
+        fi
+        if [ -z "$p" ]; then
+          # SAY WHAT ACTUALLY STOPPED IT. "No Python is available" sent a day of
+          # debugging at the image and the repositories, when the host was
+          # simply busy installing it.
+          if [ "$busy" = 1 ]; then
+            echo "FAILED: the package manager stayed locked by another process"
+            echo "        (usually cloud-init still running its own installs),"
+            echo "        so no Python could be installed here"
+          else
+            echo "FAILED: no Python >= 3.9 is available on this host"
+          fi
+          exit 1
+        fi
+        mkdir -p /usr/local/bin
+        ln -sf "$p" /usr/local/bin/python3-sysible
+        # Verify the link. Without this the task reported success on a host
+        # where it had not been created.
+        if [ ! -e /usr/local/bin/python3-sysible ]; then
+          echo "FAILED: could not create /usr/local/bin/python3-sysible"
+          exit 1
+        fi
+        echo "python3-sysible -> $p"
+      register: slep_bootstrap
+      changed_when: "'INSTALLED' in slep_bootstrap.stdout"
+
+    - name: Say what each host ended up with
+      ansible.builtin.debug:
+        msg: "{{ slep_bootstrap.stdout_lines | default([]) | last }}"
+"""
+
+_BOOTSTRAP_YML = """---
+# Run this as the FIRST step of a pipeline, before any playbook that uses
+# modules. Safe and quick to re-run: on a host that already has a usable
+# interpreter it only re-points the symlink.
+#
+# Ansible needs Python >= 3.9 ON THE TARGET to run its modules. openSUSE Leap
+# ships /usr/bin/python3 = 3.6, so without this every task -- including fact
+# gathering -- fails with:
+#
+#     SyntaxError: future feature annotations is not defined
+#
+# gather_facts: false is REQUIRED here. Gathering is the thing that fails.
+""" + _BOOTSTRAP_PLAY
+
+
+def bootstrap_playbook() -> str:
+    """The bootstrap, as a standalone playbook the RUNNER can prepend.
+
+    Same text that ships in every infrastructure project, so there is still one
+    source: a project's copy, a scaffolded import and the one SLEP runs itself
+    cannot say different things.
+    """
+    return _BOOTSTRAP_YML
 
 
 def scaffold(stage: str, project_name: str = "") -> tuple:
@@ -1515,3 +2021,80 @@ def scaffold(stage: str, project_name: str = "") -> tuple:
         raise ValueError(f"unknown stage '{stage}'")
     fname, render = entry
     return fname, render(project_name)
+
+
+# The path the cloud-init above links on every VM SLEP builds, and the DEFAULT
+# for those VMs' inventory rows.
+#
+# Asked for as "I can only put the environment variables into the inventory
+# after the VMs have been created so I can't put it in during the build phase.
+# Can we default to python3-sysible so we don't hit a problem?" -- which is
+# right: the field was optional, the operator had to know openSUSE needed it,
+# and the one image that needs it is the one where getting it wrong fails every
+# task of every run.
+#
+# Safe to default ONLY because the link is now made solely when the interpreter
+# it points at can actually run a module. While it fell back to /usr/bin/python3
+# this default would have GUARANTEED the 3.6 failure on Leap instead of risking
+# it.
+# Linking is done TWICE, and the first time is the point.
+#
+# It used to run once, at the END of the setup script -- after the
+# cross-distro installs of sshd and qemu-guest-agent. On Ubuntu that means
+# after `apt-get update && apt-get install`, which at first boot contends
+# with unattended-upgrades for the dpkg lock and can take minutes. Terraform
+# reports the VM as soon as SSH answers, so Ansible could reach the host
+# while the script was still inside apt and the link did not exist yet.
+#
+# That was harmless only while nothing depended on the link: Ubuntu used
+# Ansible's own discovery. Making the link the DEFAULT interpreter for built
+# VMs turned a latent ordering bug into a failed run --
+#     /bin/sh: 1: /usr/local/bin/python3-sysible: not found
+# on ubuntu-lab-1 and -2, while arch and rocky (no apt, script finished in
+# time) were fine.
+#
+# So: link FIRST, from whatever the image already ships, before anything
+# slow runs. Then link again after the SUSE python install, which is the
+# only case where a better interpreter appears later. The second pass is a
+# no-op everywhere else.
+_PY_LINK = (
+    "mkdir -p /usr/local/bin; rm -f /usr/local/bin/python3-sysible; for _p in /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 /usr/bin/python3.11 /usr/bin/python3.10 /usr/bin/python3.9 /usr/bin/python3; do [ -x \"$_p\" ] || continue; \"$_p\" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1 || continue; ln -sf \"$_p\" /usr/local/bin/python3-sysible; echo \"sysible: python3-sysible -> $_p\" >> /var/log/sysible-python.log; break; done || true"
+)
+
+_PY_LINK_CHECK = (
+    "[ -e /usr/local/bin/python3-sysible ] || echo 'sysible: NO python >= 3.9 on this image; Ansible cannot run its modules here' >> /var/log/sysible-python.log"
+)
+
+
+SYSIBLE_PYTHON = "/usr/local/bin/python3-sysible"
+
+# The opt-out, for an operator who wants Ansible's own discovery instead. Stored
+# like any other value and recognised at import; it never reaches an inventory.
+INTERPRETER_DISCOVER = "discover"
+
+
+def python_interpreters(spec) -> dict:
+    """{VM-name prefix: ansible_python_interpreter} for this spec.
+
+    The Terraform output carries only name, ip and user, so a built VM is matched
+    back to the group that made it by its NAME -- which is exactly what the
+    renderer builds it from (`_hostslug(group name)` + "-" + index). One function,
+    so the inventory builder cannot drift from the generator on how that name is
+    spelled.
+
+    Groups mode gives a prefix per group; the single-image path gives one for its
+    own prefix. Empty values are left out, so a spec that sets nothing produces
+    nothing and Ansible's own discovery stands.
+    """
+    out = {}
+    groups = spec.get("groups")
+    if isinstance(groups, list) and groups:
+        for i, g in enumerate(groups):
+            interp = _one_line(str((g or {}).get("python_interpreter") or "")).strip()
+            if interp:
+                out[_hostslug((g or {}).get("name"), f"vm{i + 1}")] = interp
+        return out
+    interp = _one_line(str(_opt(spec, "python_interpreter", "") or "")).strip()
+    if interp:
+        out[_one_line(str(_opt(spec, "name_prefix", "") or "")).strip() or "app"] = interp
+    return out

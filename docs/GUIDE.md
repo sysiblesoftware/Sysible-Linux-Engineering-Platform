@@ -3,6 +3,8 @@
 *Sysible Linux Engineering Platform — author, orchestrate, and run your
 automation (Ansible, Terraform) from one self-hosted console.*
 
+> **Something not working?** See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
+
 This guide is task-oriented: it walks through what each part of SLEP is for and
 how to use it, from your first playbook to a full **build → configure → maintain →
 enroll** pipeline. For installing and operating the server (Docker, TLS, the

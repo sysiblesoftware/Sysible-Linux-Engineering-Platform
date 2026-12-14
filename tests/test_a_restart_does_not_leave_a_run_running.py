@@ -36,7 +36,12 @@ def test_a_running_row_is_finished_at_startup(client):
     rid = db.create_run(pid, "terraform", "destroy", created_by="t")
     db.set_run_status(rid, "running", started=1)
 
-    assert db.reconcile_orphaned_runs() == [rid]
+    # `in`, not `==`. The database is shared across this session, so an earlier
+    # test file can leave an active row of its own and the exact-list assertion
+    # then fails on a sweep that did its job -- which is the test reporting the
+    # ORDER it ran in rather than the behaviour. (It did: [3, 4] == [4].) The
+    # companion test below is what proves the sweep leaves finished runs alone.
+    assert rid in db.reconcile_orphaned_runs()
     assert db.get_run(rid)["status"] == "failed"
 
 

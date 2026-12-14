@@ -162,7 +162,11 @@ def test_the_counts_are_recomputed_after_verification():
     src = re.sub(r'""".*?"""', '""', APP_SRC, flags=re.S)
     fn = src.index("def _enroll_infra_agents(")
     body = src[fn:fn + 4000]
-    assert "_confirm_enrolled(ctrl, results)" in body, "the agent path never verifies"
+    # The CALL, not its punctuation. Matching the exact argument list broke the
+    # day the verification learned to ask the host why it had not registered and
+    # grew a bastion/keyfile to ask over -- which is a better check, failing a
+    # test written to protect a weaker one.
+    assert "_confirm_enrolled(ctrl, results" in body, "the agent path never verifies"
     assert re.search(r'"enrolled":\s*sum\(1 for r in results if r\.get\("ok"\)\)', body), \
         "enrolled is still the installer count"
     assert '"installed": ok_n' in body, "the installer count is no longer reported at all"

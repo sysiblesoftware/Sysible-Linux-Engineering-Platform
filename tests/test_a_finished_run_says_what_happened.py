@@ -27,10 +27,20 @@ RUNS = (SRC / "Runs.jsx").read_text(encoding="utf-8")
 
 
 def _fn(src, name):
-    """A component's body, from its declaration to the next top-level one."""
+    """A component's body, from its declaration to the next top-level one.
+
+    `\nfunction ` ALONE IS NOT THE BOUNDARY. It does not match an exported
+    declaration, so a component followed by `export function ...` had its body
+    run on through the next component -- and this file's guards then measured
+    text belonging to something else entirely. That is not hypothetical: the
+    AnsibleViz case of the headline guard below passed for weeks on a headline
+    that lived in StepDetailFlow, and only admitted it when that component was
+    deleted. A guard that reads the wrong function is worse than no guard.
+    """
     i = src.index(f"function {name}(")
-    nxt = src.find("\nfunction ", i + 1)
-    return src[i:nxt if nxt > 0 else len(src)]
+    after = src[i + 1:]
+    cuts = [c for c in (after.find("\nfunction "), after.find("\nexport function ")) if c > 0]
+    return src[i:i + 1 + min(cuts)] if cuts else src[i:]
 
 
 def test_the_panels_are_given_the_status_and_the_log():
@@ -61,7 +71,13 @@ def test_a_terminal_run_with_nothing_parsed_shows_why(panel, what):
     assert what in body
 
 
-@pytest.mark.parametrize("panel", ["AnsibleViz", "EnrollViz"])
+# AnsibleViz is NOT in this list. It renders host cards and has no headline of
+# its own -- the headline went with the task matrix when that moved out, and the
+# matrix has since been folded into RunGrid. Its case here only ever passed
+# because _fn ran past it into StepDetailFlow (see _fn). RunGrid's own headline
+# is state-free ("N machine(s) · N step(s)"), so it cannot say "Starting…" at
+# all; test_no_panel_can_headline_a_finished_run_as_starting below holds that.
+@pytest.mark.parametrize("panel", ["EnrollViz"])
 def test_the_headline_never_says_starting_after_it_ended(panel):
     """Even when SOME of it parsed -- a play that reached three hosts and died
     still has no currentTask, and the headline fell through to 'Starting…'."""
@@ -97,3 +113,16 @@ def test_canceled_and_failed_both_count_as_ended():
     block = VIZ[VIZ.index("const ENDED"):][:200]
     for s in ("failed", "canceled"):
         assert f"'{s}'" in block, f"{s} is not treated as a finished run"
+
+
+def test_no_panel_can_headline_a_finished_run_as_starting():
+    """Repo-wide, so a NEW panel cannot reintroduce this. Every "Starting…" in a
+    run visualization must sit within reach of an ENDED check -- the state a run
+    is in before it begins is the one thing a finished run must never claim."""
+    for i, line in enumerate(VIZ.splitlines()):
+        if "'Starting\u2026'" not in line:
+            continue
+        window = "\n".join(VIZ.splitlines()[max(0, i - 12):i + 1])
+        assert "ENDED.has(status)" in window, (
+            "RunViz.jsx:%d headlines a run as starting with no ENDED check "
+            "within 12 lines" % (i + 1))

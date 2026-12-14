@@ -1,7 +1,8 @@
-import React, { Fragment, useEffect, useRef, useState } from 'react'
+import React, { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { api, tail, getTheme } from '../api.js'
 import { parseRun } from '../runParse.js'
-import RunViz, { PipelineFlow, stageTally } from './RunViz.jsx'
+import RunViz, { PipelineFlow, stageTally, RunGrid } from './RunViz.jsx'
+import { stepLabel } from '../fleet.js'
 import { RunModal } from './Ide.jsx'
 import { Modal, Field, CopyButton } from '../ui.jsx'
 
@@ -373,6 +374,37 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
     setRerun({ run, limit: failedHosts.join(','), startAt, tasks: (model.taskList || []).map((t) => t.name) })
   }
 
+  // THE FLEET, and what the selected stage says about it.
+  //
+  // Built from EVERY stage's log, not just the one on screen: a machine Terraform
+  // created has to stay on the graph while Ansible configures it, and has to be on
+  // the graph already (waiting) before Ansible reaches it. The selected stage then
+  // supplies each node's status and its own vocabulary. `seedHosts` carries the
+  // inventory's hosts, which is how a machine nothing has logged about yet still
+  // appears. All the decisions live in fleet.js, where they are tested.
+  const fleet = useMemo(() => {
+    const list = (seq.length ? seq : [{ id: runId, kind: engine }]).map((s) => {
+      const st = stages[s.id]
+      // status comes along: runGrid needs to know whether a step has ENDED to
+      // tell "not reached yet" from "finished and changed nothing".
+      const sstatus = s.status || (s.id === runId ? status : '')
+      return st ? { engine: st.engine, model: parseRun(st.engine, st.text), status: sstatus }
+        : (s.id === runId ? { engine, model, status: sstatus }
+          : { engine: s.kind, model: null, status: sstatus })
+    })
+    const sel = list.find((_, i) => (seq.length ? seq[i].id : runId) === runId)
+      || { engine, model }
+    // The grid is the WHOLE sequence; selecting a step highlights its columns
+    // rather than changing what is drawn, so this hands over the sequence and
+    // which step is selected, and nothing else. RunGrid derives the machines
+    // itself (runGrid -> fleetFrom), so there is one place that decides them.
+    // The INDEX as well as the label: two steps of the same engine share a
+    // label, and the grid's selection marker cannot point at one of them
+    // from a name alone.
+    const selIdx = seq.length ? seq.findIndex((x) => x.id === runId) : 0
+    return { stageList: list, selectedStep: stepLabel(sel.engine), selectedIndex: selIdx }
+  }, [seq, stages, runId, engine, model, seedHosts])
+
   return (
     <>
       <div className="row" style={{ marginBottom: 10 }}>
@@ -445,6 +477,17 @@ export function RunLog({ runId, onBack, onOpenRun, backLabel = 'Runs' }) {
               lays all stages side by side as ONE window (columns, Terraform → Enroll),
               so the entire run is visible at a glance rather than a long scroll. */}
           {seq.length <= 1 && <PipelineFlow seq={seq} runId={runId} onOpenRun={onOpenRun} />}
+          {/* ONE GRAPHIC FOR THE WHOLE RUN: machines down the side, the run's
+              STEPS across the top, the Ansible step spread into its tasks.
+              It was two boxes -- a fan-out of the selected step above a task
+              matrix of the Ansible step -- which could be about two different
+              steps at once with nothing saying so, and the upper one was a
+              single pipeline item's graph, which is the thing that was not
+              wanted. Selecting a step now highlights its COLUMNS instead of
+              redrawing the diagram. Each cell keeps its own step's word. */}
+          <RunGrid stages={fleet.stageList} seedHosts={seedHosts}
+                   selectedStep={fleet.selectedStep} selectedIndex={fleet.selectedIndex}
+                   status={status} />
           {seq.length > 1 ? (
             // Overview: all stages side by side. Click a stage to MAXIMIZE it — that
             // stage becomes the selected run (log follows) and fills the pane; the

@@ -91,8 +91,14 @@ def test_the_two_endpoints_read_the_field_the_ui_sends():
 
 # ----------------------------------------------------------------- behaviour
 
-def _calls(monkeypatch, returncode=0, stderr=""):
-    """Record the virsh argv instead of running it."""
+def _calls(monkeypatch, returncode=0, stderr="", autostart_returncode=None,
+           autostart_stderr=""):
+    """Record the virsh argv instead of running it.
+
+    The two halves (-start and -autostart) can be given DIFFERENT exit statuses:
+    start working while autostart fails is the case that used to be unreportable,
+    and a single returncode for every call could not express it. Omit the autostart
+    pair and both halves share `returncode`, as every caller before this did."""
     import backend.app as appmod
     seen = []
     monkeypatch.setattr(shutil, "which", lambda b: "/usr/bin/virsh")
@@ -101,7 +107,15 @@ def _calls(monkeypatch, returncode=0, stderr=""):
         pass
     def fake_run(cmd, *a, **k):
         seen.append(cmd)
-        r = R(); r.returncode = returncode; r.stdout = ""; r.stderr = stderr
+        r = R()
+        if autostart_returncode is not None and any("-autostart" in str(x) for x in cmd):
+            r.returncode = autostart_returncode
+            r.stdout = ""
+            r.stderr = autostart_stderr
+        else:
+            r.returncode = returncode
+            r.stdout = ""
+            r.stderr = stderr
         return r
     monkeypatch.setattr(appmod.subprocess, "run", fake_run)
     return seen
@@ -129,6 +143,43 @@ def test_an_already_active_one_is_success_not_an_error(kind, noun, monkeypatch):
     out = appmod._virsh_activate("qemu:///system", kind, "homelab")
     assert out["ok"] is True, out
     assert noun in out["output"]
+
+
+@pytest.mark.parametrize("kind,noun", [("pool", "pool"), ("net", "network")])
+def test_an_autostart_that_failed_is_not_called_set_to_start_on_boot(kind, noun, monkeypatch):
+    """The start worked; the autostart did not.
+
+    The autostart call's exit status was discarded outright, so this reported
+    "and set to start on boot" whatever happened to it. The operator then loses the
+    object at the next hypervisor reboot -- which is the precise failure this
+    one-click endpoint exists to spare them -- believing it was handled."""
+    import backend.app as appmod
+    seen = _calls(monkeypatch, autostart_returncode=1,
+                  autostart_stderr="error: Failed to create symlink: Permission denied")
+    out = appmod._virsh_activate("qemu:///system", kind, "homelab")
+    # Both halves were still attempted.
+    assert len(seen) == 2, seen
+    # Still ok: the object IS active, which is what the operator asked for. Failing
+    # the whole call would send them to the host to fix what is already done.
+    assert out["ok"] is True, out
+    assert "NOT set to start on boot" in out["output"], out
+    assert "after the hypervisor reboots" in out["output"], out
+    # And it names the one command that fixes it, on the right object.
+    assert f"virsh {kind}-autostart homelab" in out["output"], out
+    assert "Permission denied" in out["output"], out
+    assert noun in out["output"], out
+
+
+@pytest.mark.parametrize("kind", ["pool", "net"])
+def test_an_autostart_that_worked_is_still_reported_as_working(kind, monkeypatch):
+    """The other side of the same claim: when autostart really did take, the message
+    says so, and says it only then."""
+    import backend.app as appmod
+    _calls(monkeypatch)
+    out = appmod._virsh_activate("qemu:///system", kind, "homelab")
+    assert out["ok"] is True, out
+    assert "set to start on boot" in out["output"], out
+    assert "NOT set to start on boot" not in out["output"], out
 
 
 @pytest.mark.parametrize("kind", ["pool", "net"])

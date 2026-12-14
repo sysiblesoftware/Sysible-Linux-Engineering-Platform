@@ -21,7 +21,9 @@ exactly like an engine-install or run log.
 """
 from __future__ import annotations
 
+import ast
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -365,6 +367,178 @@ def _key_proxy(bastion: str) -> str:
             + f" -o ConnectTimeout=15 -o BatchMode=yes -i '{mk}' -W %h:%p {bastion}")
 
 
+# --------------------------------------------------------- ansible readiness
+#
+# "Test this host" used to run `echo SLEP_CONN_OK` and nothing else, so it proved
+# SSH and only SSH. A host could pass it and then fail every playbook on its very
+# first task. That is what happened, and the report came back as a wall of
+# ansible output ending in "The following modules failed to execute:
+# ansible.legacy.setup" -- whose real cause was four levels down in module_stdout:
+#
+#     from __future__ import annotations
+#     SyntaxError: future feature annotations is not defined
+#
+# i.e. the interpreter Ansible picked was older than 3.7 and could not even PARSE
+# the module. Saying "reachable" about that host was wrong.
+#
+# The list below is Ansible's own INTERPRETER_PYTHON_FALLBACK: it tries each in
+# order and takes the first that exists, which is why the reported host moved from
+# /usr/bin/python3 (3.6) to /usr/bin/python3.12 the moment python312 was installed
+# -- nothing had to be pointed at it. So the check has to walk the SAME list in
+# the SAME order, or it reports an interpreter Ansible would not have chosen.
+_FALLBACK_DEFAULT = ["python3.14", "python3.13", "python3.12", "python3.11",
+                     "python3.10", "python3.9", "/usr/bin/python3", "python3"]
+
+_SAFE_CAND = re.compile(r"[A-Za-z0-9_./-]+")
+
+
+_PY_IN_PATH = re.compile(r"python(\d+)(?:\.(\d+))?\Z")
+
+
+def interpreter_floor() -> tuple:
+    """The oldest Python the INSTALLED ansible-core will run a module on.
+
+    Read off the same INTERPRETER_PYTHON_FALLBACK list interpreter_candidates()
+    walks, and for the same reason: the floor is version-specific -- 2.16 went
+    down to python3.6, 2.21 stops at python3.9 -- so a hardcoded copy would
+    quietly disagree with the ansible actually running the playbooks.
+    """
+    vers = []
+    for cand in interpreter_candidates():
+        m = _PY_IN_PATH.search(cand)
+        if m and m.group(2) is not None:
+            vers.append((int(m.group(1)), int(m.group(2))))
+    return min(vers) if vers else (3, 7)
+
+
+def explain_bad_interpreter(path) -> str:
+    """"" if `path` can run Ansible's modules, else one line saying why not.
+
+    THE FIELD DOCUMENTED THIS FAILURE AND THEN ACCEPTED IT. "Python for Ansible"
+    exists because openSUSE Leap's /usr/bin/python3 is 3.6, and its own help text
+    names the exact SyntaxError that causes -- yet typing /usr/bin/python3.6 into
+    it was allowed, and produced that error on every task of every run, buried
+    several hundred characters deep in a JSON blob.
+
+    Only a path that NAMES a version can be judged here. /usr/bin/python3 and
+    /usr/local/bin/python3-sysible could be any version, and what is actually on
+    the host is the readiness check's question, not a form's.
+    """
+    p = str(path or "").strip()
+    if not p:
+        return ""
+    m = _PY_IN_PATH.search(p)
+    if not m:
+        return ""
+    major, minor = int(m.group(1)), m.group(2)
+    if major >= 3 and minor is None:
+        return ""                     # "python3" -- could be anything
+    got = (major, int(minor or 0))
+    floor = interpreter_floor()
+    if got >= floor:
+        return ""
+    # "python2" carries no minor; printing it as 2.0 names a version that does
+    # not exist on the host and makes the message look wrong to the person it
+    # is trying to help.
+    shown = "%d.%d" % got if minor is not None else str(major)
+    why = "Python %s cannot run this Ansible's modules" % shown
+    if got < (3, 7):
+        why += (": every module starts with `from __future__ import annotations`, "
+                "which needs 3.7+, so each task dies with \"SyntaxError: future "
+                "feature annotations is not defined\" before it runs")
+    else:
+        why += " -- the installed ansible-core goes no lower than %d.%d" % floor
+    return (why + ". Leave the interpreter empty to let Ansible pick the newest "
+            "Python on the host, or name one the host has -- on a VM SLEP built, "
+            "/usr/local/bin/python3-sysible.")
+
+
+def interpreter_candidates() -> list:
+    """What Ansible would try, newest first — read from the INSTALLED ansible-core.
+
+    Asked rather than assumed, because the list is version-specific: ansible-core
+    2.16 went down to python3.6, 2.21 stops at python3.9. A hardcoded copy would
+    quietly disagree with the ansible actually running the playbooks.
+    """
+    try:
+        r = subprocess.run(["ansible-config", "dump"], capture_output=True,
+                           text=True, timeout=30)
+        m = re.search(r"^INTERPRETER_PYTHON_FALLBACK\([^)]*\)\s*=\s*(\[[^\n]*\])$",
+                      r.stdout, re.M)
+        if m:
+            got = ast.literal_eval(m.group(1))
+            cands = [c for c in got if isinstance(c, str) and _SAFE_CAND.fullmatch(c)]
+            if cands:
+                return cands
+    except (OSError, subprocess.SubprocessError, ValueError, SyntaxError):
+        pass
+    return list(_FALLBACK_DEFAULT)
+
+
+def supported_floor(candidates) -> tuple:
+    """The oldest Python ansible-core will accept on a managed node.
+
+    Derived from the fallback list rather than a table of core versions: the
+    versioned entries in that list ARE the supported target range (2.21 lists
+    3.14..3.9 and documents 3.9-3.14; 2.16 listed 3.12..3.6 and supported
+    3.6-3.12). One source, and it comes from the installed core.
+    """
+    vs = []
+    for c in candidates or ():
+        m = re.fullmatch(r"(?:.*/)?python(\d+)\.(\d+)", str(c))
+        if m:
+            vs.append((int(m.group(1)), int(m.group(2))))
+    return min(vs) if vs else (3, 9)
+
+
+def _probe_script(candidates) -> str:
+    """A /bin/sh one-liner that reports the interpreter Ansible would discover.
+
+    Prints `SLEP_PY <path> <major.minor>`, or `SLEP_PY none none`. Runs on the
+    TARGET, so it assumes nothing but a POSIX shell -- the whole point is that the
+    host may have no usable Python at all.
+    """
+    safe = " ".join(c for c in candidates if _SAFE_CAND.fullmatch(str(c)))
+    return (
+        "echo SLEP_CONN_OK; "
+        f"for p in {safe}; do "
+        '  q=$(command -v "$p" 2>/dev/null) || continue; '
+        '  v=$("$q" -c "import sys;print(\'%d.%d\' % sys.version_info[:2])" 2>/dev/null) || continue; '
+        '  [ -n "$v" ] && { echo "SLEP_PY $q $v"; exit 0; }; '
+        "done; "
+        "echo 'SLEP_PY none none'")
+
+
+def read_probe(stdout: str):
+    """(path, (major, minor)) from a probe's output, or (None, None).
+
+    A host with no interpreter reports `none`, which is NOT the same as a probe
+    that never ran -- both come back here as (None, None) but the caller knows
+    which it had from SLEP_CONN_OK.
+    """
+    m = re.search(r"^SLEP_PY (\S+) (\S+)$", stdout or "", re.M)
+    if not m or m.group(1) == "none":
+        return None, None
+    v = re.fullmatch(r"(\d+)\.(\d+)", m.group(2))
+    return m.group(1), ((int(v.group(1)), int(v.group(2))) if v else None)
+
+
+def python_verdict(path, version, floor):
+    """('ok'|'old'|'none'|'unknown', sentence) for one host's interpreter."""
+    vs = ".".join(str(x) for x in floor)
+    if path is None:
+        return "none", ("no Python interpreter Ansible would use — every task will "
+                        f"fail at Gathering Facts; install python{vs} or newer")
+    if version is None:
+        return "unknown", f"Python at {path}, version unreadable"
+    if version < floor:
+        got = ".".join(str(x) for x in version)
+        return "old", (f"Python {got} at {path} is BELOW ansible-core's floor of "
+                       f"{vs} — tasks will fail at Gathering Facts; install "
+                       f"python{vs} or newer")
+    return "ok", f"Python {'.'.join(str(x) for x in version)} at {path}"
+
+
 def _pw_cmd(sshpass: str, bastion: str, target: str, remote: str) -> list[str]:
     """Password SSH to `target`. With a `bastion`, the JUMP hop authenticates with
     SLEP's managed key (via ProxyCommand) and only the target uses the password —
@@ -491,6 +665,115 @@ AGENT_INSTALL_REMOTE = (
     'else python3 -c "import zipfile; zipfile.ZipFile(\'agent.zip\').extractall()"; fi; '
     'sudo bash run_agent.sh; echo SLEP_AGENT_OK'
 )
+
+
+# WHY DIDN'T IT ENROL? Asked on the host, not of the operator.
+#
+# "agent installed, but the Controller still does not list it after 120s - check
+# `systemctl status sysible-agent` and its journal on the host" was true, and it
+# was also the end of SLEP's help: four hosts, one sentence each, and a manual
+# SSH session per host to find out which of the three possible faults it was.
+# Reported as 0/4 enrolled with the guess "the web portal isn't turning on maybe
+# or the agent bundle isn't" -- which is exactly the question this answers.
+#
+# SLEP already has the key and the jump host; it installed the bundle over this
+# same channel seconds earlier. So when a host does not register, it asks that
+# host three things, which separate the three faults:
+#
+#   unit=       the service is not running at all (install or interpreter fault)
+#   controller= it is running and aimed somewhere it cannot reach, or -- the one
+#               worth catching -- at the bundle's 127.0.0.1 default, which on a
+#               VM is the VM
+#   reach=      the address is right and nothing answers on it (routing, a
+#               firewall, the Controller not listening on that interface)
+#
+# `sudo -n`, never a bare sudo: a prompt here would hang the run for every host.
+# `set +e` throughout, because a failing probe is a FINDING and must not stop the
+# ones after it.
+AGENT_DIAGNOSE_REMOTE = (
+    'set +e; echo SLEP_DIAG_BEGIN; '
+    'echo "unit=$(systemctl is-active sysible-agent 2>&1 | head -1)"; '
+    'echo "enabled=$(systemctl is-enabled sysible-agent 2>&1 | head -1)"; '
+    'U=$(sudo -n sed -n "s/^SYSIBLE_CONTROLLER=//p" /opt/sysible-agent/sysible_agent.env '
+    '2>/dev/null | head -1); echo "controller=$U"; '
+    'if [ -n "$U" ]; then '
+    '  if command -v curl >/dev/null 2>&1; then '
+    '    echo "reach=$(curl -sS -k -m 8 -o /dev/null -w %{http_code} "$U" 2>&1 | tr "\n" " ")"; '
+    '  elif command -v wget >/dev/null 2>&1; then '
+    '    echo "reach=$(wget -q -T 8 -O /dev/null "$U" 2>&1; echo rc=$?)"; '
+    '  else echo "reach=(no curl or wget on this host)"; fi; '
+    'fi; '
+    'echo "--- last journal lines ---"; '
+    'sudo -n journalctl -u sysible-agent --no-pager -n 12 2>&1 | tail -12; '
+    'echo SLEP_DIAG_END'
+)
+
+
+def agent_diagnose_cmd(bastion: str, target: str, keyfile: str):
+    """argv to ask `target` why its agent has not registered. Same channel the
+    bundle was installed over, so it needs nothing the install did not."""
+    if not keyfile:
+        return None
+    return _key_cmd(bastion, keyfile, target, AGENT_DIAGNOSE_REMOTE)
+
+
+def read_diagnosis(stdout: str) -> dict:
+    """Pull {unit, enabled, controller, reach, journal} out of a probe's output.
+
+    Returns {} when the markers are absent -- an SSH failure, or a shell that died
+    before it started -- so the caller says nothing rather than reporting fields it
+    never read.
+    """
+    text = stdout or ""
+    if "SLEP_DIAG_BEGIN" not in text:
+        return {}
+    body = text.split("SLEP_DIAG_BEGIN", 1)[1].split("SLEP_DIAG_END", 1)[0]
+    out, journal, in_journal = {}, [], False
+    for line in body.splitlines():
+        s = line.strip()
+        if s.startswith("--- last journal"):
+            in_journal = True
+            continue
+        if in_journal:
+            if s:
+                journal.append(s)
+            continue
+        for k in ("unit", "enabled", "controller", "reach"):
+            if s.startswith(k + "="):
+                out[k] = s[len(k) + 1:].strip()
+                break
+    if journal:
+        out["journal"] = journal[-12:]
+    return out
+
+
+def diagnosis_sentence(d: dict) -> str:
+    """One line naming the fault, or '' when the probe said nothing conclusive.
+
+    Ordered by what has to be true first: a service that is not running cannot
+    have been pointed anywhere, and an address nothing answers on is not the
+    service's fault.
+    """
+    if not d:
+        return ""
+    unit = (d.get("unit") or "").strip()
+    url = (d.get("controller") or "").strip()
+    reach = (d.get("reach") or "").strip()
+    if unit and unit != "active":
+        return (f"the sysible-agent service is {unit} on this host — it was installed "
+                f"but is not running, so nothing has tried to register")
+    if not url:
+        return ("the agent has no Controller address in "
+                "/opt/sysible-agent/sysible_agent.env — the bundle did not carry one")
+    if url.startswith("https://127.0.0.1") or url.startswith("http://127.0.0.1") \
+            or "localhost" in url:
+        return (f"the agent is pointed at {url}, which on this VM is the VM itself — "
+                f"the Controller's configured address did not reach the bundle")
+    if reach and not reach.strip().split(" ")[0].isdigit():
+        return f"the agent cannot reach {url}: {reach}"
+    if reach.strip().startswith("000"):
+        return f"nothing answered at {url} from this host"
+    return ""
 
 
 def agent_install_cmd(bastion: str, target: str, keyfile: str):
@@ -686,7 +969,7 @@ def start_test(inventory_id: int, host_names, credential_id):
 
 def _run_test(key: str, inventory_id: int, only: set, credential_id, bastion: str):
     log = _log_path(key)
-    reachable, unreachable = [], []
+    reachable, unreachable, notready = [], [], []
     cleanup = lambda: None
     with log.open("w", buffering=1) as f:
         def emit(m):
@@ -706,25 +989,48 @@ def _run_test(key: str, inventory_id: int, only: set, credential_id, bastion: st
             emit("")
             env = dict(os.environ, **env_extra)
             sshpass = shutil.which("sshpass")
+            # One round trip answers both questions: can we get in, and can Ansible
+            # run once we are in. Separating them would double the SSH cost of a
+            # test whose whole job is to be cheap enough to run before every job.
+            cands = interpreter_candidates()
+            floor = supported_floor(cands)
+            probe = _probe_script(cands)
+            emit(f"-- Ansible needs Python {'.'.join(str(x) for x in floor)} or newer "
+                 "on a managed host; checking what it would discover --")
+            emit("")
+            notready = []
             for h in hosts:
                 user = conn_user or (h.get("variables") or {}).get("ansible_user") or ""
                 target = (f"{user}@" if user else "") + h["address"]
                 hop = hop_for(bastion, h["address"])   # direct when the target IS the jump host
                 if kind == "password":
-                    cmd = _pw_cmd(sshpass, hop, target, "echo SLEP_CONN_OK")
+                    cmd = _pw_cmd(sshpass, hop, target, probe)
                 else:
-                    cmd = _key_cmd(hop, keyfile, target, "echo SLEP_CONN_OK")
+                    cmd = _key_cmd(hop, keyfile, target, probe)
                 try:
                     r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
                 except subprocess.TimeoutExpired:
                     emit(f"   ✗ {h['name']} ({target}) — timed out"); unreachable.append(h["name"]); continue
                 if r.returncode == 0 and "SLEP_CONN_OK" in r.stdout:
-                    emit(f"   ✓ {h['name']} ({target}) — reachable"); reachable.append(h["name"])
+                    reachable.append(h["name"])
+                    verdict, said = python_verdict(*read_probe(r.stdout), floor)
+                    if verdict == "ok":
+                        emit(f"   ✓ {h['name']} ({target}) — reachable; {said}")
+                    else:
+                        # Reachable is not ready. Counted apart so the summary cannot
+                        # call a host that will fail every task a success.
+                        emit(f"   ⚠ {h['name']} ({target}) — reachable, but {said}")
+                        notready.append(h["name"])
                 else:
                     emit(f"   ✗ {h['name']} ({target}) — {_err_line(r, has_bastion=bool(hop))}")
                     unreachable.append(h["name"])
             emit("")
-            emit(f"== {len(reachable)} reachable, {len(unreachable)} unreachable ==")
+            emit(f"== {len(reachable)} reachable, {len(unreachable)} unreachable"
+                 + (f", {len(notready)} NOT READY for Ansible" if notready else "")
+                 + " ==")
+            if notready:
+                emit(f"   {', '.join(notready)} answer SSH but Ansible cannot run on "
+                     "them — a job against this inventory will fail at Gathering Facts.")
             if unreachable and not reachable:
                 if bastion:
                     emit("Tip: if the jump host reached the targets but the tunnel closed, it can't route "
@@ -741,4 +1047,5 @@ def _run_test(key: str, inventory_id: int, only: set, credential_id, bastion: st
             except OSError:
                 pass
             with _lock:
-                _state[key] = {"status": "done", "ok": len(reachable), "failed": len(unreachable)}
+                _state[key] = {"status": "done", "ok": len(reachable),
+                               "failed": len(unreachable), "notready": len(notready)}

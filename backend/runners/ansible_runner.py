@@ -26,7 +26,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .. import db, keydist, projcfg, vault
+from .. import db, infra, keydist, projcfg, vault
 from . import _common
 
 # Transient per-run sudo passwords (never persisted): set just before launch(),
@@ -124,6 +124,98 @@ def _why_the_yaml_will_not_parse(target: str, e) -> str:
             + " ansible-playbook would stop at the same place." + _ON_DISK
             + " (If this is not the file you meant, an Ansible step's target is the "
               "playbook to run.)")
+
+
+# Either prefix: `secrets.` is the name the console now uses, `vault.` is the
+# one older playbooks were written against. Both resolve, so both are checked.
+_VAULT_REF = re.compile(r"\b(?:secrets|vault)\.([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def unresolved_vault_refs(text: str, known) -> list:
+    """Names a playbook reads as `vault.<name>` that this run's vault will not carry.
+
+    REPORTED as a run that did nine tasks, changed five things on one host, and
+    then died on task ten with "object of type 'dict' has no attribute
+    'deploy_key'" -- Jinja's phrasing for a key that is not in the vault dict. It
+    never says "there is no vault secret called deploy_key", and because the task
+    carried no_log every host's own line was censored, so the only useful words
+    in the whole run were in the task-level error.
+
+    SLEP knows both sides before it launches: the playbook text, and the names
+    db.all_secret_ciphertexts returns for the project's org. Comparing them costs
+    nothing and moves the news from task ten to the header.
+
+    A WARNING, never a refusal, and deliberately under-eager -- a false positive
+    here would block a working playbook, which is worse than the error it saves:
+
+      * Only the dotted `vault.name` form. `vault['name']`, a computed name, or a
+        name built by concatenation are all left alone.
+      * An expression carrying `default(` is skipped: an explicit fallback is the
+        author saying absence is fine.
+      * YAML comment lines are skipped, or the commentary around a snippet would
+        report itself.
+      * Unparsable or unreadable playbook -> nothing. ansible-playbook will say
+        so in its own words a moment later.
+    """
+    out = set()
+    body = text or ""
+    for m in _VAULT_REF.finditer(body):
+        name = m.group(1)
+        if name in known:
+            continue
+        line_start = body.rfind("\n", 0, m.start()) + 1
+        if body[line_start:m.start()].lstrip().startswith("#"):
+            continue
+        # The enclosing {{ ... }}, so `default(` anywhere in the chain counts.
+        open_at = body.rfind("{{", 0, m.start())
+        close_at = body.find("}}", m.end())
+        if open_at != -1 and close_at != -1 and "default(" in body[open_at:close_at]:
+            continue
+        out.add(name)
+    return sorted(out)
+
+
+def vault_warning(missing, vault_names, cred_names=()) -> str:
+    """The header note for vault names a run cannot resolve, or '' for none.
+
+    Separate from unresolved_vault_refs so the WORDS can be tested, because the
+    words are the whole point: the error this replaces was "object of type 'dict'
+    has no attribute 'deploy_key'".
+
+    It names the missing reference, lists what the vault does hold (the reported
+    case was a wrong name, not a missing secret, and the operator cannot see the
+    vault from a run log), and -- the part that would actually have ended it --
+    says so when the name belongs to a CREDENTIAL instead.
+
+    SLEP keeps two stores and the sidebar offers both: Credentials are SSH
+    identities for REACHING machines, Variable Vault holds values a playbook
+    READS. Only the vault is injected, as vault.<name>. The reporter had a
+    credential named deploy_key, wrote {{ vault.deploy_key }}, and got a sentence
+    about dict attributes. Nothing told them the two are different stores -- so
+    this does, by name.
+    """
+    if not missing:
+        return ""
+    refs = ", ".join("secrets." + n for n in missing)
+    is_are = "is" if len(missing) == 1 else "are"
+    out = [f"WARNING: this playbook reads {refs}, which {is_are} not in this "
+           "project's Secrets."]
+    crossed = [n for n in missing if n in set(cred_names or ())]
+    if crossed:
+        names = ", ".join(crossed)
+        out.append(
+            f"{names} {'is' if len(crossed) == 1 else 'are'} a CREDENTIAL, not a "
+            "Secret -- those are two different stores, and only Secrets are readable "
+            "as secrets.<name> (or the older vault.<name>). A credential is an SSH "
+            "identity for reaching a machine; it is not a value a playbook can read, "
+            "and an SSH key is not a password.")
+    if vault_names:
+        out.append("Secrets has: " + ", ".join(sorted(vault_names)) + ".")
+    else:
+        out.append("Secrets is empty.")
+    out.append("Add it under Secrets, or correct the name, or the task that reads "
+               "it will fail.")
+    return " ".join(out)
 
 
 def why_not_a_playbook(workdir, target: str):
@@ -234,10 +326,47 @@ def pop_secret_vars(run_id: int) -> dict:
 #
 # Kept as a pure function: it is the part worth testing, and it needs no fleet.
 VERBOSITY_MAX = 4
+# An upper bound, not a recommendation: every fork is a process plus an SSH
+# connection on the control node, so a large value fails as resource errors that
+# read like target faults.
+FORKS_MAX = 100
+# What SLEP uses when the step does not say. Ansible's own default is 5
+# (config/base.yml DEFAULT_FORKS), a number from an era of far smaller fleets:
+# at 5 a hundred VMs configure in twenty waves, and even eight roll through in
+# two for no reason. 20 is a quarter of the ceiling above, so it stays inside the
+# same file-handle budget that FORKS_MAX was chosen for, while putting a typical
+# lab in one wave and a hundred VMs in five. A step that sets `forks` still wins.
+FORKS_DEFAULT = 20
 # Ansible tag names: identifiers, optionally comma-separated. Deliberately strict
 # — a typo here silently selects NO tasks and the run "succeeds" having done
 # nothing, which is the worst failure shape available.
 _TAGS_RE = re.compile(r"\A[A-Za-z0-9_.:@+-]+(?:\s*,\s*[A-Za-z0-9_.:@+-]+)*\Z")
+
+
+# A path, and nothing that could be read as anything else. The value never
+# touches a shell -- it is one argv element -- so this is about catching a
+# mistake early, the same reason _TAGS_RE exists.
+_INTERP_RE = re.compile(r"\A/?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\Z")
+
+
+def _has_bootstrap(playbook) -> bool:
+    """Does this playbook already bring the bootstrap in itself?
+
+    A scaffolded project imports bootstrap-python.yml, and an operator may have
+    pasted the play in. Running it twice is harmless but prints a whole extra
+    play, and an operator reading the output should not have to work out why the
+    same thing happened to every host two plays running.
+
+    Text, not YAML: this must never be the reason a run does not start, and a
+    playbook that cannot be read here is one ansible-playbook will complain
+    about far more clearly in a moment.
+    """
+    try:
+        body = Path(playbook).read_text()
+    except Exception:    # noqa: BLE001 - unreadable, binary, gone
+        return False
+    return ("bootstrap-python.yml" in body
+            or "/usr/local/bin/python3-sysible" in body)
 
 
 def build_options(opts: dict) -> tuple[list[str], list[str], str]:
@@ -294,6 +423,48 @@ def build_options(opts: dict) -> tuple[list[str], list[str], str]:
             argv.append("-" + "v" * v)
             notes.append(f"verbosity: -{'v' * v}")
 
+    # --forks: how many hosts Ansible configures at once. Ansible's default is 5
+    # (config/base.yml DEFAULT_FORKS), which is a 1970s-polite number on a fleet
+    # -- eight VMs then roll through in two waves for no reason. AAP puts this on
+    # a job template; it was the one option of that set SLEP did not carry at all.
+    # Bounded because each fork is a forked process with its own SSH connection
+    # on the CONTROL node: set it to 500 on a container with a modest file-handle
+    # limit and the run dies partway through with errors that look like the
+    # targets' fault.
+    forks = opts.get("forks")
+    if forks not in (None, "", 0, "0"):
+        try:
+            f = int(forks)
+        except (TypeError, ValueError):
+            return [], [], f"forks must be a whole number 1-{FORKS_MAX}; got {forks!r}"
+        if not 1 <= f <= FORKS_MAX:
+            return [], [], f"forks must be 1-{FORKS_MAX}; got {f}"
+        argv += ["--forks", str(f)]
+        notes.append(f"forks: {f} hosts at a time")
+
+    # --- ansible_python_interpreter, for THIS RUN -------------------------
+    #
+    # The interpreter could be said per built VM ("Python for Ansible"), per host
+    # (the Vars cell) and per group (Group variables) -- everywhere except at the
+    # moment you press Run. So trying a different Python meant editing the
+    # inventory, running, and editing it back, and the edit outlived the
+    # experiment if you forgot.
+    #
+    # It goes out as an EXTRA VAR, which is the highest-precedence place Ansible
+    # takes a variable from. That is what makes this a run-level override rather
+    # than a fourth thing competing with the other three: whatever the inventory
+    # says, this wins, for this run only, and nothing is left behind afterwards.
+    interp = str(opts.get("python_interpreter") or "").strip()
+    if interp:
+        why = keydist.explain_bad_interpreter(interp)
+        if why:
+            return [], [], why
+        if not _INTERP_RE.match(interp):
+            return [], [], ("the Python interpreter must be a path "
+                            "(letters, digits, _ . / -); got %r" % interp)
+        argv += ["-e", "ansible_python_interpreter=" + interp]
+        notes.append(f"python interpreter for this run: {interp}")
+
     if opts.get("idempotence"):
         # NOT an argv flag — it is a second pass, run after the first succeeds.
         if opts.get("check"):
@@ -346,9 +517,9 @@ def _ansible_group(name: str) -> str:
 
 
 # Render-time injection guards (defence-in-depth; the API validates on input too).
-_RE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)$")
-_RE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
-_RE_VAL = re.compile(r"^[A-Za-z0-9_.:/@=+-]+$")   # safe as a bare INI host-var token
+_RE_HOST = re.compile(r"^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\Z")
+_RE_USER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
+_RE_VAL = re.compile(r"^[A-Za-z0-9_.:/@=+-]+\Z")   # safe as a bare INI host-var token
 
 
 def _ini_safe_host(s) -> bool:
@@ -363,10 +534,39 @@ def _ini_safe_val(s) -> bool:
     return bool(_RE_VAL.fullmatch(str(s)))
 
 
-def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_key: str = "") -> None:
+def _ini_vars(variables) -> list:
+    """`key=value` lines for an INI vars block, dropping anything that could not
+    sit there safely.
+
+    Shared by the host line and the [<group>:vars] blocks so one definition of
+    "safe" covers both. A var becomes a connection setting the moment Ansible
+    reads it (ansible_ssh_common_args -> ProxyCommand -> arbitrary commands on
+    the control node), so a value carrying whitespace or quotes is dropped rather
+    than quoted: an INI inventory has no escaping that survives Ansible's own
+    parse, and a half-quoted value would break every host in the group instead of
+    just that line.
+    """
+    out = []
+    for k, v in (variables or {}).items():
+        if not re.fullmatch(r"[A-Za-z0-9_]+", str(k)):
+            continue
+        vs = v if isinstance(v, str) else json.dumps(v)
+        if not _ini_safe_val(vs):
+            continue
+        out.append(f"{k}={vs}")
+    return out
+
+
+def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_key: str = "",
+                      group_vars: dict | None = None) -> None:
     """Write an Ansible INI inventory from SLEP hosts. Hosts are grouped by their
     comma-separated `groups`; every host also lands in the implicit `all`. SSH
-    connection vars come from the attached credential."""
+    connection vars come from the attached credential.
+
+    `group_vars` is {group: {var: value}} and is written as [<group>:vars], the
+    level Ansible provides for "true of every host in this group". Host variables
+    still win over it, which is Ansible's own precedence and the behaviour you
+    want: a group sets the rule and one host overrides it."""
     # group name -> list of "hostline"
     groups: dict[str, list[str]] = {}
     ungrouped: list[str] = []
@@ -393,13 +593,7 @@ def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_
         if credential and credential.get("kind") == "ssh_password" and credential.get("secret"):
             parts.append(f"ansible_password={credential['secret']}")
             parts.append(f"ansible_become_password={credential['secret']}")
-        for k, v in (h.get("variables") or {}).items():
-            if not re.fullmatch(r"[A-Za-z0-9_]+", str(k)):
-                continue
-            vs = v if isinstance(v, str) else json.dumps(v)
-            if not _ini_safe_val(vs):
-                continue   # a value with whitespace/quotes can't sit safely on an INI host line
-            parts.append(f"{k}={vs}")
+        parts.extend(_ini_vars(h.get("variables")))
         line = " ".join(parts)
         if bhost and h["address"] == bhost:
             direct_names.append(h["name"])
@@ -416,6 +610,24 @@ def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_
             f.write(line + "\n")
         for g, lines in groups.items():
             f.write(f"\n[{g}]\n")
+            for line in lines:
+                f.write(line + "\n")
+        # [<group>:vars]. Sanitised group names only -- a name is written between
+        # brackets, so one carrying a space or a bracket would not break that
+        # group but the PARSE OF THE WHOLE FILE, taking every host with it.
+        for g, gv in sorted((group_vars or {}).items()):
+            g = _ansible_group(str(g))
+            if not g:
+                continue
+            lines = _ini_vars(gv)
+            if not lines:
+                continue
+            # A group with variables but no hosts here still gets its header, so
+            # the file says plainly that the group exists and is empty rather
+            # than leaving a :vars block attached to nothing.
+            if g not in groups:
+                f.write(f"\n[{g}]\n")
+            f.write(f"\n[{g}:vars]\n")
             for line in lines:
                 f.write(line + "\n")
         # Optional SSH jump host (bastion): reach every host through it. Native
@@ -443,6 +655,177 @@ def _render_inventory(hosts, credential, dest: Path, bastion: str = "", bastion_
                     f.write(n + "\n")
                 f.write("\n[slep_direct:vars]\n")
                 f.write(f"ansible_ssh_common_args={common}\n")
+
+
+# The exact phrase CPython prints when `from __future__ import annotations` is
+# compiled by an interpreter older than 3.7. Ansible puts that line at the top of
+# every module it ships to a target, so on such a host EVERY task dies this way.
+_OLD_PYTHON_SIG = "future feature annotations is not defined"
+
+# The other half of the same mistake: an interpreter was NAMED and is not there.
+# Ansible says so plainly, once per host, inside the same JSON blob.
+_NO_PYTHON_SIG = "The module interpreter "
+
+# apt refusing a version its index still lists. The index is stale: the mirror
+# has moved on and the .deb that was there at image-build time is gone.
+_STALE_APT_SIG = "404  Not Found"
+
+
+def _old_python_hosts(line: str):
+    """(host, interpreter) for each host in a fatal line carrying that error.
+
+    Ansible reports it as one JSON blob per host, with the SyntaxError buried in
+    `module_stdout` and the interpreter it chose in `discovered_interpreter_python`
+    -- the two facts that together name the problem, several hundred characters
+    apart inside a line nobody reads to the end.
+    """
+    import re as _re
+    host = ""
+    m = _re.search(r"fatal:\s*\[([^\]]+)\]", line)
+    if m:
+        host = m.group(1).split(" -> ")[0].strip()
+    interp = ""
+    m = _re.search(r'"discovered_interpreter_python"\s*:\s*"([^"]+)"', line)
+    if m:
+        interp = m.group(1)
+    # BOTH conditions. The host guard was added to stop a bare [ERROR] summary
+    # becoming a bullet, and in doing so replaced the signature check -- which
+    # made every `fatal:` line of any kind look like this failure. Caught by the
+    # tests that were already here, which is what they are for.
+    return [(host, interp)] if (host and _OLD_PYTHON_SIG in line) else []
+
+
+def _missing_python_hosts(line: str):
+    """(host, interpreter) for a host told to use an interpreter that is absent."""
+    import re as _re
+    if _NO_PYTHON_SIG not in line or "was not found" not in line:
+        return []
+    host = ""
+    m = _re.search(r"fatal:\s*\[([^\]]+)\]", line)
+    if m:
+        host = m.group(1).split(" -> ")[0].strip()
+    interp = ""
+    m = _re.search(r"The module interpreter '([^']+)' was not found", line)
+    if m:
+        interp = m.group(1)
+    # NO HOST NAME, NO ROW. Ansible prints this error twice: once as the
+    # `fatal: [name]` line and once in a bare `[ERROR]: Task failed` summary
+    # that carries the interpreter but names nobody. Falling back to "a host"
+    # put a phantom bullet above the real ones -- reported from a live run as
+    #     * a host: /usr/bin/python3.11
+    #     * suse-lab-1: /usr/bin/python3.11
+    # which invents a machine that does not exist.
+    return [(host, interp)] if (host and interp) else []
+
+
+def _did_you_mean_python(path: str) -> str:
+    """A plausible correction for a mistyped interpreter path, or ''.
+
+    `/usr/bin/python.311` is the reported one: the dot landed before the major
+    version instead of after it. Digits are digits, so this only ever SUGGESTS --
+    the host is the authority on what it has, and the advice says so.
+    """
+    import re as _re
+    m = _re.match(r"^(.*/)python\.?(\d)\.?(\d+)$", path or "")
+    if not m:
+        return ""
+    cand = f"{m.group(1)}python{m.group(2)}.{m.group(3)}"
+    return "" if cand == path else cand
+
+
+def _emit_missing_python_help(emit, hosts: dict) -> None:
+    """The interpreter was set, and does not exist on the host.
+
+    Reported straight after the setting that fixes the too-old-Python case was
+    added, with:
+
+        The module interpreter '/usr/bin/python.311' was not found.
+        /bin/sh: /usr/bin/python.311: No such file or directory
+
+    That is a typo -- python.311 for python3.11 -- and the run says so three
+    times in three different wordings without ever saying WHERE the value came
+    from. SLEP set it, from the group's "Python for Ansible" field or a host
+    variable, so SLEP is the one that can say so.
+    """
+    emit("")
+    emit("!! THE PYTHON INTERPRETER SLEP WAS TOLD TO USE IS NOT ON THE HOST.")
+    emit("   This is the value from the group's \"Python for Ansible\" field in")
+    emit("   Build infrastructure, or an ansible_python_interpreter variable set on")
+    emit("   the host's row or its group under Inventories:")
+    for name in sorted(hosts):
+        path = hosts[name]
+        hint = _did_you_mean_python(path)
+        emit(f"     \u2022 {name}: {path}" + (f"   \u2014 did you mean {hint}?" if hint else ""))
+    emit("")
+    emit("   `ls /usr/bin/python3.*` on the host says what is really there. Fix the")
+    emit("   field and re-run; clearing it puts Ansible's own discovery back.")
+
+
+def _emit_stale_apt_help(emit, hosts: list) -> None:
+    """apt's index lists a version the mirror no longer has.
+
+    Reported as a 404 on tzdata-legacy while installing chrony. Nothing is wrong
+    with the playbook or the mirror: the image was built when that version was
+    current, the archive has since replaced it, and the cached index still names
+    the old file. Every apt host in the play fails together, which makes it look
+    like a network fault -- the fetch of the OTHER package in the same
+    transaction succeeded, in the same second.
+    """
+    emit("")
+    emit("!! APT'S PACKAGE INDEX IS STALE on: " + ", ".join(sorted(hosts)))
+    emit("   A 404 on a .deb the index still lists means the mirror has moved on")
+    emit("   since this image was built. The download that failed sat in the same")
+    emit("   transaction as one that worked, so this is not the network.")
+    emit("   Refresh the index before installing. In a playbook:")
+    emit("       - ansible.builtin.apt: { update_cache: true, cache_valid_time: 3600 }")
+    emit("         when: ansible_facts['os_family'] == 'Debian'")
+    emit("   SLEP's \"Install a package\" building block does this for you.")
+
+
+def _emit_old_python_help(emit, hosts: dict) -> None:
+    """Say that the TARGET's python is too old, and how to point past it.
+
+    Reported as "I get this error all the time", with:
+
+        The following modules failed to execute: ansible.legacy.setup.
+        Module result deserialization failed: No start of json char found
+
+    and, far down the blob, a SyntaxError on `from __future__ import annotations`
+    in a file called AnsiballZ_setup.py. Nothing in the headline says Python, says
+    which host, or says a version -- so it reads as Ansible being flaky, and it is
+    not: that future import needs Python 3.7 or newer, every module Ansible ships
+    begins with it, and so EVERY task on such a host dies identically.
+
+    It is also per host, which is what makes it look random: in the reported run
+    rocky-lab-2 was fine on /usr/bin/python3.12 while the two openSUSE boxes
+    failed on /usr/bin/python3, in the same play, seconds apart.
+    """
+    emit("")
+    emit("!! PYTHON TOO OLD ON THE TARGET -- not an Ansible fault, and not random.")
+    emit("   Every module Ansible ships starts with `from __future__ import")
+    emit("   annotations`, which needs Python 3.7+. The interpreter it found on")
+    emit("   these hosts is older, so every task on them fails the same way:")
+    for name in sorted(hosts):
+        interp = hosts[name]
+        emit(f"     \u2022 {name}" + (f" -- it chose {interp}" if interp else ""))
+    emit("")
+    emit("   Two ways out, and the first needs nothing installed:")
+    emit("     1. POINT IT AT A NEWER PYTHON the host already has. Check with")
+    emit("        `ls /usr/bin/python3.*` on the host; openSUSE Leap ships 3.6 as")
+    emit("        /usr/bin/python3 while a python311 package puts 3.11 beside it.")
+    emit("        Then set it in Inventories -> open the inventory, and either:")
+    emit("          - the Vars cell on the host's row, for one host, or")
+    emit("          - Group variables, for every host in a group at once")
+    emit("              [suse]  ansible_python_interpreter=/usr/bin/python3.11")
+    emit("        On a VM SLEP built, use /usr/local/bin/python3-sysible: SLEP")
+    emit("        points that at whichever modern python it installed at first")
+    emit("        boot, so it is right without knowing which version that was.")
+    emit("        No change to the playbook either way.")
+    emit("     2. INSTALL a newer python on the image and rebuild, if you would")
+    emit("        rather the default interpreter be the right one.")
+    emit("")
+    emit("   Setting it per host is also what stops the warning above it: the")
+    emit("   discovered interpreter is a guess Ansible re-makes every run.")
 
 
 def _emit_unreachable_help(emit, has_bastion: bool, proxy_hop_closed: bool,
@@ -613,14 +996,40 @@ def launch(run_id: int) -> None:
             # The jump hop authenticates with SLEP's managed key (installed on the
             # bastion by 'Prepare jump host' / 'Distribute SSH key').
             _render_inventory(hosts, credential, inv_file, bastion=bastion,
-                              bastion_key=keydist.managed_key_path())
+                              bastion_key=keydist.managed_key_path(),
+                              group_vars=db.get_group_vars(run["inventory_id"])
+                              if run.get("inventory_id") else {})
 
             # Freshly-applied VMs may still be booting — wait for :22 so the cadence
             # (apply → inventory → configure) doesn't race the boot. No-op delay when
             # hosts are already up, or when reached through a jump host.
             _wait_for_ssh(hosts, emit, bastion=bastion)
 
-            cmd = ["ansible-playbook", "-i", str(inv_file), str(playbook)]
+            # SLEP RUNS THE BOOTSTRAP ITSELF, ahead of the operator's playbook.
+            #
+            # It was a file shipped with the project, then a play the scaffold
+            # wrote, and both depend on the playbook being wired up correctly.
+            # It was not, twice, and the only way to tell was to read the task
+            # columns of a failed run and notice the bootstrap's tasks missing.
+            # An operator should not have to audit that.
+            #
+            # ansible-playbook takes playbooks with nargs='+' and runs them in
+            # order (ansible/cli/playbook.py), so prepending one needs no change
+            # to anything the operator owns -- and the command line SLEP prints
+            # above the run shows plainly whether it happened.
+            #
+            # Skipped when the playbook already imports or contains it, so a
+            # scaffolded project does not run it twice.
+            opts = pop_opts(run_id) or {}
+            boot_argv = []
+            if opts.get("bootstrap_python", True) and not _has_bootstrap(playbook):
+                bfile = tmp / "slep-bootstrap-python.yml"
+                bfile.write_text(infra.bootstrap_playbook())
+                boot_argv = [str(bfile)]
+                emit("-- preparing interpreters first: SLEP runs its bootstrap play "
+                     "before your playbook, so a host whose python is too old for "
+                     "Ansible's modules is fixed rather than failing at task one")
+            cmd = ["ansible-playbook", "-i", str(inv_file), *boot_argv, str(playbook)]
             # Private key selection. SLEP's managed key is the ONE key baked into
             # every VM it builds, so for those hosts it's the reliable identity. Use
             # the operator's chosen SSH-key credential when it's actually a valid key;
@@ -654,12 +1063,20 @@ def launch(run_id: int) -> None:
                 extra_ssh_args = f"-o IdentityFile={managed_key}"
             # Job options: --limit/--start-at-task/--tags/--skip-tags/--check/
             # --diff/--force-handlers/-v, and the idempotence second pass.
-            opts = pop_opts(run_id)
             opt_argv, opt_notes, opt_err = build_options(opts)
             if opt_err:
                 emit(f"!! {opt_err}")
                 raise RuntimeError(opt_err)
-            cmd += opt_argv
+            # THE FLEET DEFAULT, applied here rather than in build_options, which
+            # reports only what the step itself asked for. Ansible's own default
+            # is 5 (config/base.yml DEFAULT_FORKS) -- a number from an era of far
+            # smaller fleets. At 5 a hundred VMs configure in twenty waves and
+            # even a lab of eight rolls through in two, for nothing. A step that
+            # sets `forks` still wins; this only fills the silence.
+            if "--forks" not in opt_argv:
+                opt_argv += ["--forks", str(FORKS_DEFAULT)]
+                opt_notes.append(f"forks: {FORKS_DEFAULT} hosts at a time (SLEP's default; "
+                                 f"ansible's own is 5)")
             for note in opt_notes:
                 emit(f"-- {note}")
             # Extra vars go through a 0600 @file, not `-e k=v` on argv — a value the
@@ -680,11 +1097,19 @@ def launch(run_id: int) -> None:
             # PROJECT'S org so a run can never materialise another tenant's secrets.
             _porg = (project or {}).get("org_id")
             secrets = db.all_secret_ciphertexts([_porg] if _porg else None)
+            vault_names = {n for n, _ in secrets}
             if secrets:
                 vfile = tmp / "vault.json"
                 fd = os.open(str(vfile), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 try:
-                    os.write(fd, json.dumps({"vault": {n: vault.decrypt(ct) for n, ct in secrets}}).encode())
+                    # BOTH names, one dict. The page is called Secrets and new
+                    # playbooks say secrets.<name>; `vault.` is what every existing
+                    # playbook says and keeps working indefinitely. Renaming the
+                    # label without this would have broken all of them, and leaving
+                    # the label alone keeps a name that collides with Ansible Vault
+                    # -- a different thing entirely (ansible-vault encrypted files).
+                    _vals = {n: vault.decrypt(ct) for n, ct in secrets}
+                    os.write(fd, json.dumps({"secrets": _vals, "vault": _vals}).encode())
                 finally:
                     os.close(fd)
                 cmd += ["-e", "@" + str(vfile)]
@@ -715,6 +1140,14 @@ def launch(run_id: int) -> None:
                 finally:
                     os.close(fd)
                 cmd += ["-e", "@" + str(bfile)]
+
+            # LAST, deliberately. Among extra vars Ansible takes the last one
+            # given, and opt_argv carries the run's own
+            # `-e ansible_python_interpreter=...`. Added before the files above,
+            # a stale value in the Variables box would silently outrank the field
+            # the operator just filled in. Every other flag here is
+            # position-independent.
+            cmd += opt_argv
 
             env = dict(os.environ)
             # The project's ansible.cfg (edited via the console's "Ansible Config"
@@ -785,7 +1218,23 @@ def launch(run_id: int) -> None:
             emit(f"$ {_common.shown_cmd(cmd, redact)}")
             emit(f"-- inventory: {len(hosts)} host(s); credential: "
                  f"{credential['name'] if credential else 'none'}"
-                 f"{'; jump host: ' + bastion if bastion else ''} --\n")
+                 f"{'; jump host: ' + bastion if bastion else ''} --")
+            # Say it HERE, not on the task that reads it. See unresolved_vault_refs.
+            try:
+                _missing = unresolved_vault_refs(
+                    playbook.read_text(encoding="utf-8", errors="replace"), vault_names)
+            except OSError:
+                _missing = []
+            if _missing:
+                # Credential NAMES only -- include_secret stays off; this needs to
+                # recognise a name, not read a key.
+                try:
+                    _creds = [c["name"] for c in db.list_credentials(
+                        org_ids=[_porg] if _porg else None)]
+                except Exception:   # noqa: BLE001 - a warning must never break a run
+                    _creds = []
+                emit("-- " + vault_warning(_missing, vault_names, _creds) + " --")
+            emit("")
             log.flush()
 
             if _common.is_stopped(run_id):
@@ -800,10 +1249,26 @@ def launch(run_id: int) -> None:
             )
             _common.register(run_id, proc)
             unreachable = proxy_hop_closed = auth_denied = timed_out = False
+            old_python: dict[str, str] = {}
+            missing_python: dict[str, str] = {}
+            stale_apt: set[str] = set()
             try:
                 for line in proc.stdout:      # live stream
                     log.write(_common.mask(line, redact) if redact else line)
                     log.flush()
+                    # PYTHON TOO OLD ON THE TARGET, which arrives as a SyntaxError
+                    # in a temp file nobody has heard of. See _emit_old_python_help.
+                    if _OLD_PYTHON_SIG in line:
+                        for name, interp in _old_python_hosts(line):
+                            old_python[name] = interp
+                    if _NO_PYTHON_SIG in line:
+                        for name, interp in _missing_python_hosts(line):
+                            missing_python[name] = interp
+                    if _STALE_APT_SIG in line and "Failed to fetch" in line:
+                        import re as _re2
+                        m2 = _re2.search(r"fatal:\s*\[([^\]]+)\]", line)
+                        if m2:
+                            stale_apt.add(m2.group(1).split(" -> ")[0].strip())
                     if "UNREACHABLE!" in line:
                         unreachable = True
                     if "Connection closed by UNKNOWN" in line:
@@ -824,6 +1289,12 @@ def launch(run_id: int) -> None:
             emit(f"\n== finished: exit code {rc} ==")
             if unreachable:
                 _emit_unreachable_help(emit, bool(bastion), proxy_hop_closed, auth_denied, timed_out)
+            if old_python:
+                _emit_old_python_help(emit, old_python)
+            if missing_python:
+                _emit_missing_python_help(emit, missing_python)
+            if stale_apt:
+                _emit_stale_apt_help(emit, sorted(stale_apt))
 
             # THE IDEMPOTENCE CHECK. A correct playbook describes a desired state,
             # so running it twice changes nothing the second time. Anything that
