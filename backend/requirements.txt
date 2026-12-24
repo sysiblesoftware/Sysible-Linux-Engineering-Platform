@@ -11,12 +11,12 @@
 # controller, connect, idp, flashback, baseline, visualizer, updater -- already
 # pins exactly; tests/test_the_platform_pins_what_it_installs.py keeps them in
 # step, and keeps every cryptography pin equal across the repositories.
-fastapi==0.139.0
-uvicorn[standard]==0.50.2
-pydantic==2.13.4
-python-multipart==0.0.32
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+python-multipart==0.0.37
 requests==2.34.2
 # 49.0.0 carries PYSEC-2026-3552 (Bleichenbacher oracle in pkcs7_decrypt_*;
 # fixed in 50.0.0). This file said `>=42.0`, which installs it.
-cryptography==50.0.2
-PyYAML==6.0.4
+cryptography==51.0.1
+PyYAML==6.0.5
